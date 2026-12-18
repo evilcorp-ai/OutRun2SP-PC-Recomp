@@ -6,6 +6,7 @@ width = 1280
 height = 768
 fullscreen = false
 vsync = true
+aspect = auto
 bloom = 0.30
 mute = false
 volume = 0.85

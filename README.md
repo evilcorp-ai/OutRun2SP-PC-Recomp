@@ -7,8 +7,8 @@ A native Windows 10 & Windows 11 (x86-64) static recompilation port of **OutRun 
 ## Features
 
 - **Full Static x86-32 → C11 Recompilation:** All `7,543` functions (`371,541+` instructions) lifted into native Win64 code with zero emulation interpreter overhead.
-- **Hardware OpenGL Shader Pipeline & High-DPI / Hybrid GPU Support:** Direct WGL hardware execution of `GL_NV_vertex_program2` + `GL_NV_fragment_program2` / `GL_ARB_fragment_program`, VBO/FBO support, embedded Windows 10/11 **Per-Monitor V2 High-DPI** awareness, automatic discrete GPU routing (`NvOptimusEnablement` / `AmdPowerXpressRequestHighPerformance`), scalable resolution (`960x540`, `1280x768`, `1920x1080`, `2560x1440`, `3840x2160`), borderless fullscreen (`F11` / `Alt+Enter`), and 60 FPS VSync.
-- **48 kHz Stereo Audio:** Real-time WinMM `waveOut` PCM mixer bridging `SEGAAPI_*` and CRI ADX (`lbrna`) audio streams.
+- **Hardware OpenGL Shader Pipeline, Smart Ultrawide Aspect & High-DPI / Hybrid GPU Support:** Direct WGL hardware execution of `GL_NV_vertex_program2` + `GL_NV_fragment_program2` / `GL_ARB_fragment_program`, VBO/FBO support, embedded Windows 10/11 **Per-Monitor V2 High-DPI** awareness, automatic discrete GPU routing (`NvOptimusEnablement` / `AmdPowerXpressRequestHighPerformance`), smart aspect-ratio scaling (`aspect = auto | fit | stretch` — full-bleed on `16:10`–`16:9` and clean `5:3` pillarboxing on `21:9` / `32:9` sim-rig ultrawides & `4:3`), borderless fullscreen (`F11` / `Alt+Enter`), and 60 FPS VSync.
+- **48 kHz Real-Time Stereo Audio:** Zero-allocation WinMM `waveOut` PCM mixer bridging `SEGAAPI_*` and CRI ADX (`lbrna`) audio streams with automatic USB/Bluetooth audio output hot-plug recovery.
 - **Controls & Persistence:** Keyboard + plug-and-play Windows 11 **Xbox Bluetooth / Wireless / Wired** controller support (all 4 XInput slots with hot-plug/wake-from-sleep reconnect, direct analog steering & triggers, optional rumble, plus WinMM HID gamepad fallback), Free Play mode, and persistent EEPROM saves (`resources/saves/eeprom.bin`).
 
 ## Controls

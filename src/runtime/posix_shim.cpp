@@ -23,6 +23,7 @@
 #include <string.h>
 #include <time.h>
 
+#include <algorithm>
 #include <atomic>
 #include <condition_variable>
 #include <mutex>
@@ -114,7 +115,7 @@ std::unordered_map<uint32_t, GuestDir*> g_dirs;
 
 /* --- Guest POSIX threads & sync --- */
 struct GuestMutex {
-    std::mutex mtx;
+    std::recursive_mutex mtx;
 };
 struct GuestCond {
     std::condition_variable_any cv;
@@ -130,6 +131,7 @@ struct GuestThread {
 std::mutex g_sync_mutex;
 uint32_t g_next_sync_id = 1u;
 std::atomic<uint32_t> g_next_thread_slot{1};
+thread_local uint32_t tl_guest_tid = 0x10000u;
 std::unordered_map<uint32_t, GuestMutex*>  g_mutexes;
 std::unordered_map<uint32_t, GuestCond*>   g_conds;
 std::unordered_map<uint32_t, GuestSem*>    g_sems;
@@ -201,14 +203,40 @@ int guest_vsnprintf(RecompContext* ctx, char* dst, size_t cap, const char* fmt, 
             continue;
         }
         const char* spec_start = p++;
+        const char* flags_start = p;
         while (*p && strchr("-+ #0", *p)) ++p;
-        int width_dyn = 0, prec_dyn = 0;
-        if (*p == '*') { width_dyn = (int)next_u32(); ++p; }
-        else while (*p >= '0' && *p <= '9') ++p;
-        if (*p == '.') {
+        size_t flags_len = (size_t)(p - flags_start);
+
+        bool has_width = false;
+        int width_val = 0;
+        if (*p == '*') {
+            has_width = true;
+            width_val = std::clamp((int)next_u32(), -512, 512);
             ++p;
-            if (*p == '*') { prec_dyn = (int)next_u32(); ++p; }
-            else while (*p >= '0' && *p <= '9') ++p;
+        } else if (*p >= '0' && *p <= '9') {
+            has_width = true;
+            while (*p >= '0' && *p <= '9') {
+                width_val = std::min(512, width_val * 10 + (*p - '0'));
+                ++p;
+            }
+        }
+
+        bool has_prec = false;
+        int prec_val = 0;
+        if (*p == '.') {
+            has_prec = true;
+            ++p;
+            if (*p == '*') {
+                prec_val = (int)next_u32();
+                if (prec_val < 0) { has_prec = false; prec_val = 0; }
+                else prec_val = std::min(prec_val, 512);
+                ++p;
+            } else {
+                while (*p >= '0' && *p <= '9') {
+                    prec_val = std::min(512, prec_val * 10 + (*p - '0'));
+                    ++p;
+                }
+            }
         }
         int is_ll = 0, is_l = 0;
         if (*p == 'l') {
@@ -225,18 +253,38 @@ int guest_vsnprintf(RecompContext* ctx, char* dst, size_t cap, const char* fmt, 
             continue;
         }
 
+        /* Build normalized subfmt with concrete numeric width/precision (no '*' vararg hazards) */
+        char flags_buf[16] = {};
+        if (flags_len >= sizeof(flags_buf)) flags_len = sizeof(flags_buf) - 1;
+        memcpy(flags_buf, flags_start, flags_len);
+        flags_buf[flags_len] = '\0';
+
+        char w_buf[16] = {};
+        char pr_buf[16] = {};
+        if (has_width) {
+            if (width_val < 0) {
+                if (!strchr(flags_buf, '-') && strlen(flags_buf) + 1 < sizeof(flags_buf)) {
+                    strcat(flags_buf, "-");
+                }
+                snprintf(w_buf, sizeof(w_buf), "%d", -width_val);
+            } else {
+                snprintf(w_buf, sizeof(w_buf), "%d", width_val);
+            }
+        }
+        if (has_prec) {
+            snprintf(pr_buf, sizeof(pr_buf), ".%d", prec_val);
+        }
+
         char subfmt[64];
-        size_t slen = (size_t)(p - spec_start + 1);
-        if (slen >= sizeof(subfmt)) slen = sizeof(subfmt) - 1;
-        memcpy(subfmt, spec_start, slen);
-        subfmt[slen] = '\0';
+        snprintf(subfmt, sizeof(subfmt), "%%%s%s%s%s%c",
+                 flags_buf, w_buf, pr_buf, is_ll ? "ll" : "", conv);
+        (void)spec_start;
 
         char buf[1024];
         if (conv == 's') {
             uint32_t s_va = next_u32();
             const char* s = s_va ? reinterpret_cast<const char*>(MEM_PTR(ctx, s_va)) : "(null)";
-            if (strchr(subfmt, '*')) snprintf(buf, sizeof(buf), subfmt, width_dyn ? width_dyn : prec_dyn, s);
-            else snprintf(buf, sizeof(buf), subfmt, s);
+            snprintf(buf, sizeof(buf), subfmt, s);
             out.append(buf);
         } else if (conv == 'f' || conv == 'F' || conv == 'e' || conv == 'E' || conv == 'g' || conv == 'G') {
             double v = next_f64();
@@ -293,6 +341,7 @@ uint32_t gcc33_str_alloc(const char* s, uint32_t len, uint32_t cap) {
     if (cap < len) cap = len;
     if (cap < 16u) cap = 16u;
     uint32_t rep_va = guest_malloc((uint32_t)sizeof(Gcc33StringRep) + cap + 1u);
+    if (!rep_va) return 0;
     Gcc33StringRep* rep = reinterpret_cast<Gcc33StringRep*>(g_runtime.arena + rep_va);
     rep->length = len;
     rep->capacity = cap;
@@ -301,6 +350,32 @@ uint32_t gcc33_str_alloc(const char* s, uint32_t len, uint32_t cap) {
     if (s && len > 0) memcpy(g_runtime.arena + data_va, s, len);
     g_runtime.arena[data_va + len] = 0;
     return data_va;
+}
+
+uint32_t gcc33_str_length(uint32_t data_va) {
+    if (!data_va) return 0u;
+    if (data_va >= GUEST_HEAP_BASE + sizeof(Gcc33StringRep) &&
+        data_va < GUEST_HEAP_BASE + GUEST_HEAP_SIZE) {
+        const Gcc33StringRep* rep = reinterpret_cast<const Gcc33StringRep*>(
+            g_runtime.arena + data_va - sizeof(Gcc33StringRep));
+        if (rep->length <= rep->capacity && data_va + rep->length < GUEST_HEAP_BASE + GUEST_HEAP_SIZE) {
+            return rep->length;
+        }
+    }
+    return (uint32_t)strlen(reinterpret_cast<const char*>(g_runtime.arena + data_va));
+}
+
+void gcc33_str_release_old(uint32_t data_va) {
+    if (data_va >= GUEST_HEAP_BASE + sizeof(Gcc33StringRep) &&
+        data_va < GUEST_HEAP_BASE + GUEST_HEAP_SIZE) {
+        uint32_t rep_va = data_va - (uint32_t)sizeof(Gcc33StringRep);
+        Gcc33StringRep* rep = reinterpret_cast<Gcc33StringRep*>(g_runtime.arena + rep_va);
+        if (rep->refcount > 0) {
+            rep->refcount--;
+        } else {
+            guest_free(rep_va);
+        }
+    }
 }
 
 uint32_t g_ctype_table_va = 0;
@@ -379,6 +454,8 @@ void recomp_plt_call(RecompContext* ctx, const char* sym) {
         ctx->eax = guest_malloc(arg_u32(ctx, 0));
     } else if (strcmp(sym, "calloc") == 0) {
         ctx->eax = guest_calloc(arg_u32(ctx, 0), arg_u32(ctx, 1));
+    } else if (strcmp(sym, "realloc") == 0) {
+        ctx->eax = guest_realloc(arg_u32(ctx, 0), arg_u32(ctx, 1));
     } else if (strcmp(sym, "free") == 0 || strcmp(sym, "_ZdlPv") == 0 ||
                strcmp(sym, "_ZNSt24__default_alloc_templateILb1ELi0EE10deallocateEPvj") == 0) {
         guest_free(arg_u32(ctx, 0));
@@ -489,7 +566,23 @@ void recomp_plt_call(RecompContext* ctx, const char* sym) {
                 if (*p == '%') {
                     ++p;
                     if (*p == '%' || *p == '\0') continue;
-                    if (*p == '*') continue;
+                    if (*p == '*') {
+                        while (*p && !isalpha((unsigned char)*p) && *p != '[' && *p != '%') ++p;
+                        if (*p == '[') {
+                            ++p;
+                            if (*p == '^') ++p;
+                            if (*p == ']') ++p;
+                            while (*p && *p != ']') ++p;
+                        }
+                        continue;
+                    }
+                    while (*p && !isalpha((unsigned char)*p) && *p != '[' && *p != '%') ++p;
+                    if (*p == '[') {
+                        ++p;
+                        if (*p == '^') ++p;
+                        if (*p == ']') ++p;
+                        while (*p && *p != ']') ++p;
+                    }
                     a[n] = arg_ptr(ctx, 2 + n);
                     n++;
                 }
@@ -564,6 +657,10 @@ void recomp_plt_call(RecompContext* ctx, const char* sym) {
     } else if (strcmp(sym, "fputc") == 0) {
         FILE* f = resolve_guest_file(arg_u32(ctx, 1));
         ctx->eax = f ? (uint32_t)fputc(arg_i32(ctx, 0), f) : (uint32_t)-1;
+    } else if (strcmp(sym, "fflush") == 0) {
+        uint32_t f_va = arg_u32(ctx, 0);
+        FILE* f = f_va ? resolve_guest_file(f_va) : nullptr;
+        ctx->eax = f_va ? (f ? (uint32_t)fflush(f) : (uint32_t)-1) : (uint32_t)fflush(nullptr);
     } else if (strcmp(sym, "open") == 0) {
         const char* gp = arg_cstr(ctx, 0);
         char win_path[1024];
@@ -590,6 +687,10 @@ void recomp_plt_call(RecompContext* ctx, const char* sym) {
         ctx->eax = (uint32_t)_read(arg_i32(ctx, 0), arg_ptr(ctx, 1), arg_u32(ctx, 2));
     } else if (strcmp(sym, "write") == 0) {
         ctx->eax = (uint32_t)_write(arg_i32(ctx, 0), arg_ptr(ctx, 1), arg_u32(ctx, 2));
+    } else if (strcmp(sym, "lseek") == 0) {
+        ctx->eax = (uint32_t)_lseek(arg_i32(ctx, 0), arg_i32(ctx, 1), arg_i32(ctx, 2));
+    } else if (strcmp(sym, "fsync") == 0) {
+        ctx->eax = (uint32_t)_commit(arg_i32(ctx, 0));
     } else if (strcmp(sym, "mkdir") == 0) {
         char win_path[1024];
         guest_resolve_path(arg_cstr(ctx, 0), win_path, sizeof(win_path));
@@ -677,22 +778,29 @@ void recomp_plt_call(RecompContext* ctx, const char* sym) {
     else if (strcmp(sym, "gettimeofday") == 0) {
         uint32_t tv_va = arg_u32(ctx, 0);
         if (tv_va) {
-            static LARGE_INTEGER s_freq = {};
-            static LARGE_INTEGER s_start_qpc = {};
-            static uint64_t s_base_usec = 0;
-            if (s_freq.QuadPart == 0) {
-                timeBeginPeriod(1);
-                QueryPerformanceFrequency(&s_freq);
-                QueryPerformanceCounter(&s_start_qpc);
-                FILETIME ft;
-                GetSystemTimeAsFileTime(&ft);
-                uint64_t t = (((uint64_t)ft.dwHighDateTime << 32) | ft.dwLowDateTime) - 116444736000000000ULL;
-                s_base_usec = t / 10ULL;
-            }
-            LARGE_INTEGER now;
+            struct MonotonicClockBase {
+                LARGE_INTEGER freq = {};
+                LARGE_INTEGER start_qpc = {};
+                uint64_t base_usec = 0;
+                MonotonicClockBase() {
+                    timeBeginPeriod(1);
+                    QueryPerformanceFrequency(&freq);
+                    QueryPerformanceCounter(&start_qpc);
+                    FILETIME ft = {};
+                    GetSystemTimeAsFileTime(&ft);
+                    uint64_t t = (((uint64_t)ft.dwHighDateTime << 32) | ft.dwLowDateTime) - 116444736000000000ULL;
+                    base_usec = t / 10ULL;
+                }
+            };
+            static const MonotonicClockBase s_clk;
+            LARGE_INTEGER now = {};
             QueryPerformanceCounter(&now);
-            uint64_t elapsed_us = (uint64_t)(((double)(now.QuadPart - s_start_qpc.QuadPart) * 1000000.0) / (double)s_freq.QuadPart);
-            uint64_t total_us = s_base_usec + elapsed_us;
+            uint64_t delta = (now.QuadPart > s_clk.start_qpc.QuadPart)
+                                 ? (uint64_t)(now.QuadPart - s_clk.start_qpc.QuadPart)
+                                 : 0ULL;
+            uint64_t fq = (s_clk.freq.QuadPart > 0) ? (uint64_t)s_clk.freq.QuadPart : 1000000ULL;
+            uint64_t elapsed_us = (delta / fq) * 1000000ULL + ((delta % fq) * 1000000ULL) / fq;
+            uint64_t total_us = s_clk.base_usec + elapsed_us;
             MEM_W32(ctx, tv_va + 0u, (uint32_t)(total_us / 1000000ULL));
             MEM_W32(ctx, tv_va + 4u, (uint32_t)(total_us % 1000000ULL));
         }
@@ -703,14 +811,17 @@ void recomp_plt_call(RecompContext* ctx, const char* sym) {
         if (p) MEM_W32(ctx, p, t);
         ctx->eax = t;
     } else if (strcmp(sym, "localtime_r") == 0) {
-        time_t t = (time_t)MEM_R32(ctx, arg_u32(ctx, 0));
-        struct tm* lt = localtime(&t);
+        uint32_t t_va = arg_u32(ctx, 0);
         uint32_t out_va = arg_u32(ctx, 1);
-        if (lt && out_va) {
-            int32_t* gtm = (int32_t*)MEM_PTR(ctx, out_va);
-            gtm[0] = lt->tm_sec; gtm[1] = lt->tm_min; gtm[2] = lt->tm_hour;
-            gtm[3] = lt->tm_mday; gtm[4] = lt->tm_mon; gtm[5] = lt->tm_year;
-            gtm[6] = lt->tm_wday; gtm[7] = lt->tm_yday; gtm[8] = lt->tm_isdst;
+        if (t_va && out_va) {
+            time_t t = (time_t)MEM_R32(ctx, t_va);
+            struct tm lt_buf = {};
+            if (localtime_s(&lt_buf, &t) == 0) {
+                int32_t* gtm = (int32_t*)MEM_PTR(ctx, out_va);
+                gtm[0] = lt_buf.tm_sec;  gtm[1] = lt_buf.tm_min;  gtm[2] = lt_buf.tm_hour;
+                gtm[3] = lt_buf.tm_mday; gtm[4] = lt_buf.tm_mon;  gtm[5] = lt_buf.tm_year;
+                gtm[6] = lt_buf.tm_wday; gtm[7] = lt_buf.tm_yday; gtm[8] = lt_buf.tm_isdst;
+            }
         }
         ctx->eax = out_va;
     } else if (strcmp(sym, "usleep") == 0) {
@@ -735,22 +846,31 @@ void recomp_plt_call(RecompContext* ctx, const char* sym) {
         const RecompDispatchEntry* cmp_e = recomp_lookup_entry(cmp_va);
         if (cmp_e && sz > 0 && nmemb > 1) {
             uint32_t tmp_va = guest_malloc(sz);
-            for (uint32_t i = 0; i + 1 < nmemb; ++i) {
-                for (uint32_t j = i + 1; j < nmemb; ++j) {
-                    uint32_t a_va = base_va + i * sz;
-                    uint32_t b_va = base_va + j * sz;
-                    RECOMP_PUSH32(ctx, b_va);
-                    RECOMP_PUSH32(ctx, a_va);
-                    recomp_invoke_va(ctx, cmp_va);
-                    ctx->esp += 8u;
-                    if ((int32_t)ctx->eax > 0) {
-                        memcpy(MEM_PTR(ctx, tmp_va), MEM_PTR(ctx, a_va), sz);
-                        memcpy(MEM_PTR(ctx, a_va), MEM_PTR(ctx, b_va), sz);
-                        memcpy(MEM_PTR(ctx, b_va), MEM_PTR(ctx, tmp_va), sz);
+            if (tmp_va) {
+                /* O(N log N) Ciura Shellsort using guest comparator callback */
+                static const uint32_t kGaps[] = { 1750u, 701u, 301u, 132u, 57u, 23u, 10u, 4u, 1u };
+                for (uint32_t gap : kGaps) {
+                    if (gap >= nmemb) continue;
+                    for (uint32_t i = gap; i < nmemb; ++i) {
+                        memcpy(MEM_PTR(ctx, tmp_va), MEM_PTR(ctx, base_va + i * sz), sz);
+                        uint32_t j = i;
+                        while (j >= gap) {
+                            uint32_t prev_va = base_va + (j - gap) * sz;
+                            RECOMP_PUSH32(ctx, tmp_va);
+                            RECOMP_PUSH32(ctx, prev_va);
+                            recomp_invoke_va(ctx, cmp_va);
+                            ctx->esp += 8u;
+                            if ((int32_t)ctx->eax <= 0) break;
+                            memcpy(MEM_PTR(ctx, base_va + j * sz), MEM_PTR(ctx, prev_va), sz);
+                            j -= gap;
+                        }
+                        if (j != i) {
+                            memcpy(MEM_PTR(ctx, base_va + j * sz), MEM_PTR(ctx, tmp_va), sz);
+                        }
                     }
                 }
+                guest_free(tmp_va);
             }
-            guest_free(tmp_va);
         }
     } else if (strcmp(sym, "exit") == 0) {
         ctx->stop_requested = 1;
@@ -889,24 +1009,29 @@ void recomp_plt_call(RecompContext* ctx, const char* sym) {
         uint32_t tid_va = arg_u32(ctx, 0);
         uint32_t fn_va = arg_u32(ctx, 2);
         uint32_t fn_arg = arg_u32(ctx, 3);
-        uint32_t slot = g_next_thread_slot.fetch_add(1);
         uint32_t stack_va = guest_malloc(0x00100000u);
-        GuestThread* gt = new GuestThread();
-        {
-            std::lock_guard<std::mutex> lk(g_sync_mutex);
-            g_threads[slot] = gt;
+        if (!stack_va) {
+            ctx->eax = 11u; /* EAGAIN */
+        } else {
+            uint32_t slot = g_next_thread_slot.fetch_add(1);
+            GuestThread* gt = new GuestThread();
+            {
+                std::lock_guard<std::mutex> lk(g_sync_mutex);
+                g_threads[slot] = gt;
+            }
+            if (tid_va) MEM_W32(ctx, tid_va, slot);
+            gt->th = std::thread([fn_va, fn_arg, stack_va, slot, gt]() {
+                tl_guest_tid = slot;
+                RecompContext tctx;
+                guest_context_init(&tctx);
+                tctx.esp = stack_va + 0x000FF000u;
+                tctx.ebp = tctx.esp;
+                RECOMP_PUSH32(&tctx, fn_arg);
+                run_guest_thread_seh(&tctx, fn_va);
+                gt->ret_val = tctx.eax;
+            });
+            ctx->eax = 0;
         }
-        if (tid_va) MEM_W32(ctx, tid_va, slot);
-        gt->th = std::thread([fn_va, fn_arg, stack_va, gt]() {
-            RecompContext tctx;
-            guest_context_init(&tctx);
-            tctx.esp = stack_va + 0x000FF000u;
-            tctx.ebp = tctx.esp;
-            RECOMP_PUSH32(&tctx, fn_arg);
-            run_guest_thread_seh(&tctx, fn_va);
-            gt->ret_val = tctx.eax;
-        });
-        ctx->eax = 0;
     } else if (strcmp(sym, "pthread_join") == 0) {
         uint32_t slot = arg_u32(ctx, 0);
         uint32_t ret_va = arg_u32(ctx, 1);
@@ -931,7 +1056,7 @@ void recomp_plt_call(RecompContext* ctx, const char* sym) {
         if (gt && gt->th.joinable()) gt->th.detach();
         ctx->eax = 0;
     } else if (strcmp(sym, "pthread_self") == 0) {
-        ctx->eax = GetCurrentThreadId();
+        ctx->eax = tl_guest_tid;
     } else if (strcmp(sym, "pthread_attr_init") == 0 || strcmp(sym, "pthread_attr_setschedparam") == 0 ||
                strcmp(sym, "pthread_attr_setschedpolicy") == 0 || strcmp(sym, "pthread_getschedparam") == 0 ||
                strcmp(sym, "pthread_setschedparam") == 0) {
@@ -981,26 +1106,51 @@ void recomp_plt_call(RecompContext* ctx, const char* sym) {
         uint32_t other_va = arg_u32(ctx, 1);
         uint32_t other_data = MEM_R32(ctx, other_va);
         const char* s = other_data ? (const char*)MEM_PTR(ctx, other_data) : "";
-        uint32_t len = (uint32_t)strlen(s);
+        uint32_t len = gcc33_str_length(other_data);
         MEM_W32(ctx, this_va, gcc33_str_alloc(s, len, len));
     } else if (strcmp(sym, "_ZNSs4_Rep10_M_destroyERKSaIcE") == 0) {
         uint32_t rep_va = arg_u32(ctx, 0);
-        if (rep_va >= GUEST_HEAP_BASE) guest_free(rep_va);
+        if (rep_va >= GUEST_HEAP_BASE && rep_va < GUEST_HEAP_BASE + GUEST_HEAP_SIZE) {
+            guest_free(rep_va);
+        }
     } else if (strcmp(sym, "_ZNSs6appendEPKcj") == 0) {
         uint32_t this_va = arg_u32(ctx, 0);
-        const char* s = arg_cstr(ctx, 1);
+        uint32_t s_va = arg_u32(ctx, 1);
         uint32_t add_len = arg_u32(ctx, 2);
         uint32_t cur_data = MEM_R32(ctx, this_va);
-        const char* cur_s = cur_data ? (const char*)MEM_PTR(ctx, cur_data) : "";
-        uint32_t cur_len = (uint32_t)strlen(cur_s);
-        uint32_t new_data = gcc33_str_alloc(nullptr, cur_len + add_len, cur_len + add_len);
-        memcpy(MEM_PTR(ctx, new_data), cur_s, cur_len);
-        if (s && add_len) memcpy(MEM_PTR(ctx, new_data + cur_len), s, add_len);
-        g_runtime.arena[new_data + cur_len + add_len] = 0;
-        MEM_W32(ctx, this_va, new_data);
+        uint32_t cur_len = gcc33_str_length(cur_data);
+        /* Snapshot source bytes before allocating/releasing in case s aliases cur_data */
+        std::string combined;
+        combined.reserve((size_t)cur_len + (size_t)add_len);
+        if (cur_data && cur_len) combined.append((const char*)MEM_PTR(ctx, cur_data), cur_len);
+        if (s_va && add_len) combined.append((const char*)MEM_PTR(ctx, s_va), add_len);
+        uint32_t new_data = gcc33_str_alloc(combined.data(), (uint32_t)combined.size(), (uint32_t)combined.size());
+        if (new_data) {
+            gcc33_str_release_old(cur_data);
+            MEM_W32(ctx, this_va, new_data);
+        }
         ctx->eax = this_va;
     } else if (strcmp(sym, "_ZNSs7replaceEjjPKcj") == 0) {
         uint32_t this_va = arg_u32(ctx, 0);
+        uint32_t pos = arg_u32(ctx, 1);
+        uint32_t n1 = arg_u32(ctx, 2);
+        uint32_t s_va = arg_u32(ctx, 3);
+        uint32_t n2 = arg_u32(ctx, 4);
+        uint32_t cur_data = MEM_R32(ctx, this_va);
+        uint32_t cur_len = gcc33_str_length(cur_data);
+        if (pos > cur_len) pos = cur_len;
+        if (n1 > cur_len - pos) n1 = cur_len - pos;
+        const char* cur_ptr = cur_data ? (const char*)MEM_PTR(ctx, cur_data) : "";
+        std::string rep_str;
+        rep_str.reserve((size_t)(cur_len - n1) + (size_t)n2);
+        if (pos > 0) rep_str.append(cur_ptr, pos);
+        if (s_va && n2 > 0) rep_str.append((const char*)MEM_PTR(ctx, s_va), n2);
+        if (pos + n1 < cur_len) rep_str.append(cur_ptr + pos + n1, cur_len - (pos + n1));
+        uint32_t new_data = gcc33_str_alloc(rep_str.data(), (uint32_t)rep_str.size(), (uint32_t)rep_str.size());
+        if (new_data) {
+            gcc33_str_release_old(cur_data);
+            MEM_W32(ctx, this_va, new_data);
+        }
         ctx->eax = this_va;
     } else {
         fprintf(stderr, "[WARN] Unhandled PLT import: %s\n", sym);

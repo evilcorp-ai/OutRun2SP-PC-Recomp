@@ -383,12 +383,30 @@ bool open_di_slot(const DIDEVICEINSTANCEA* inst, HWND hwnd, bool want_ffb, DiDev
     return true;
 }
 
+void restart_ffb_if_wheel(const DiDeviceSlot* slot) {
+    if (slot == &g_wheel && slot->dev && slot->has_ffb) {
+        DIPROPDWORD dp = {};
+        dp.diph.dwSize = sizeof(dp);
+        dp.diph.dwHeaderSize = sizeof(DIPROPHEADER);
+        dp.diph.dwObj = 0;
+        dp.diph.dwHow = DIPH_DEVICE;
+        dp.dwData = DIPROPAUTOCENTER_OFF;
+        slot->dev->SetProperty(DIPROP_AUTOCENTER, &dp.diph);
+        if (g_ffb_spring) g_ffb_spring->Start(1, 0);
+        if (g_ffb_const)  g_ffb_const->Start(1, 0);
+        g_last_spring_coeff = -1;
+        g_last_const_mag = 0;
+    }
+}
+
 bool poll_di_state(DiDeviceSlot* slot, DIJOYSTATE2* out_js) {
     if (!slot || !slot->dev || !out_js) return false;
+    bool reacquired = false;
     HRESULT hr = slot->dev->Poll();
     if (hr == DIERR_INPUTLOST || hr == DIERR_NOTACQUIRED) {
         hr = slot->dev->Acquire();
         if (SUCCEEDED(hr)) {
+            reacquired = true;
             hr = slot->dev->Poll();
         }
     }
@@ -399,12 +417,16 @@ bool poll_di_state(DiDeviceSlot* slot, DIJOYSTATE2* out_js) {
     hr = slot->dev->GetDeviceState(sizeof(DIJOYSTATE2), out_js);
     if (hr == DIERR_INPUTLOST || hr == DIERR_NOTACQUIRED) {
         if (SUCCEEDED(slot->dev->Acquire())) {
+            reacquired = true;
             hr = slot->dev->GetDeviceState(sizeof(DIJOYSTATE2), out_js);
         }
     }
     if (FAILED(hr)) {
         slot->fail_streak++;
         return false;
+    }
+    if (reacquired) {
+        restart_ffb_if_wheel(slot);
     }
     slot->fail_streak = 0;
     return true;

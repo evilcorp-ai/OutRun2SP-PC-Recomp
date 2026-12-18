@@ -9,8 +9,8 @@
 
 namespace {
 constexpr size_t kTraceRingSize = 64;
-uint32_t g_trace_ring[kTraceRingSize];
-size_t g_trace_head = 0;
+thread_local uint32_t g_trace_ring[kTraceRingSize] = {};
+thread_local size_t g_trace_head = 0;
 }
 
 const RecompDispatchEntry* recomp_lookup_entry(uint32_t va) {

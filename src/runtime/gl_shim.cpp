@@ -35,7 +35,10 @@ int      g_headless = 0;
 int      g_gl_debug = 0;
 int      g_gl_err_count = 0;
 float    g_bloom_strength = 0.30f;
+int      g_aspect_mode = 0; /* 0 = auto (fill 16:10..16:9, pillarbox/letterbox ultrawide & 4:3), 1 = fit 5:3, 2 = stretch */
 int      g_shader_patch_logged = 0;
+bool     g_timer_period_active = false;
+GLfloat  g_guest_clear_color[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
 bool     g_in_begin_end = false;
 HWND     g_hwnd = nullptr;
 HDC      g_hdc = nullptr;
@@ -179,15 +182,50 @@ PFN_glBeginOcclusionQueryNV        p_glBeginOcclusionQueryNV = nullptr;
 PFN_glEndOcclusionQueryNV          p_glEndOcclusionQueryNV = nullptr;
 PFN_glGetOcclusionQueryuivNV       p_glGetOcclusionQueryuivNV = nullptr;
 
+void compute_fbo0_box(int* out_x, int* out_y, int* out_w, int* out_h) {
+    int cw = g_client_w > 0 ? g_client_w : 1;
+    int ch = g_client_h > 0 ? g_client_h : 1;
+    const double target_ar = 1280.0 / 768.0; /* 5:3 = 1.6667 */
+    const double win_ar = (double)cw / (double)ch;
+
+    bool preserve_ar = false;
+    if (g_aspect_mode == 1) {
+        preserve_ar = true;
+    } else if (g_aspect_mode == 0) {
+        /* Auto: fill standard 16:10..16:9 displays edge-to-edge; pillarbox/letterbox ultrawide (21:9, 32:9) & 4:3 */
+        preserve_ar = (win_ar < 1.50 || win_ar > 1.85);
+    }
+
+    if (!preserve_ar) {
+        *out_x = 0;
+        *out_y = 0;
+        *out_w = cw;
+        *out_h = ch;
+        return;
+    }
+
+    int box_w = cw;
+    int box_h = ch;
+    if (win_ar > target_ar) {
+        box_w = std::max(1, (int)((double)ch * target_ar + 0.5));
+    } else {
+        box_h = std::max(1, (int)((double)cw / target_ar + 0.5));
+    }
+    *out_x = (cw - box_w) / 2;
+    *out_y = (ch - box_h) / 2;
+    *out_w = box_w;
+    *out_h = box_h;
+}
+
 void apply_active_viewport() {
     if (!g_hglrc) return;
     if (g_bound_fbo == 0u) {
-        int cw = g_client_w > 0 ? g_client_w : 1;
-        int ch = g_client_h > 0 ? g_client_h : 1;
-        GLint sx = (GLint)((int64_t)g_logical_viewport[0] * cw / 1280);
-        GLint sy = (GLint)((int64_t)g_logical_viewport[1] * ch / 768);
-        GLsizei sw = (GLsizei)((int64_t)g_logical_viewport[2] * cw / 1280);
-        GLsizei sh = (GLsizei)((int64_t)g_logical_viewport[3] * ch / 768);
+        int bx = 0, by = 0, bw = 1, bh = 1;
+        compute_fbo0_box(&bx, &by, &bw, &bh);
+        GLint sx = bx + (GLint)((int64_t)g_logical_viewport[0] * bw / 1280);
+        GLint sy = by + (GLint)((int64_t)g_logical_viewport[1] * bh / 768);
+        GLsizei sw = (GLsizei)((int64_t)g_logical_viewport[2] * bw / 1280);
+        GLsizei sh = (GLsizei)((int64_t)g_logical_viewport[3] * bh / 768);
         glViewport(sx, sy, sw > 0 ? sw : 1, sh > 0 ? sh : 1);
     } else {
         GLsizei vw = g_logical_viewport[2] > 0 ? g_logical_viewport[2] : 1;
@@ -199,12 +237,12 @@ void apply_active_viewport() {
 void apply_active_scissor() {
     if (!g_hglrc) return;
     if (g_bound_fbo == 0u) {
-        int cw = g_client_w > 0 ? g_client_w : 1;
-        int ch = g_client_h > 0 ? g_client_h : 1;
-        GLint sx = (GLint)((int64_t)g_logical_scissor[0] * cw / 1280);
-        GLint sy = (GLint)((int64_t)g_logical_scissor[1] * ch / 768);
-        GLsizei sw = (GLsizei)((int64_t)g_logical_scissor[2] * cw / 1280);
-        GLsizei sh = (GLsizei)((int64_t)g_logical_scissor[3] * ch / 768);
+        int bx = 0, by = 0, bw = 1, bh = 1;
+        compute_fbo0_box(&bx, &by, &bw, &bh);
+        GLint sx = bx + (GLint)((int64_t)g_logical_scissor[0] * bw / 1280);
+        GLint sy = by + (GLint)((int64_t)g_logical_scissor[1] * bh / 768);
+        GLsizei sw = (GLsizei)((int64_t)g_logical_scissor[2] * bw / 1280);
+        GLsizei sh = (GLsizei)((int64_t)g_logical_scissor[3] * bh / 768);
         glScissor(sx, sy, sw > 0 ? sw : 1, sh > 0 ? sh : 1);
     } else {
         GLsizei sw = g_logical_scissor[2] > 0 ? g_logical_scissor[2] : 1;
@@ -645,6 +683,7 @@ void ensure_gl_window() {
     }
 
     timeBeginPeriod(1);
+    g_timer_period_active = true;
     if (p_wglSwapIntervalEXT) {
         p_wglSwapIntervalEXT(0);
     }
@@ -905,6 +944,10 @@ void gl_shim_set_bloom(float strength) {
     g_bloom_strength = std::clamp(strength, 0.0f, 1.0f);
 }
 
+void gl_shim_set_aspect_mode(int mode) {
+    g_aspect_mode = (mode >= 0 && mode <= 2) ? mode : 0;
+}
+
 void gl_shim_configure(int width, int height, int fullscreen, int vsync,
                        int max_frames, int capture_frame, const char* capture_path) {
     if (width > 0) g_cfg_w = width;
@@ -941,6 +984,26 @@ void gl_shim_pump_messages(void) {
         if (msg.message == WM_QUIT) {
             g_close_requested = true;
         }
+    }
+}
+
+void gl_shim_shutdown(void) {
+    if (g_hglrc) {
+        wglMakeCurrent(nullptr, nullptr);
+        wglDeleteContext(g_hglrc);
+        g_hglrc = nullptr;
+    }
+    if (g_hwnd && g_hdc) {
+        ReleaseDC(g_hwnd, g_hdc);
+        g_hdc = nullptr;
+    }
+    if (g_hwnd) {
+        DestroyWindow(g_hwnd);
+        g_hwnd = nullptr;
+    }
+    if (g_timer_period_active) {
+        timeEndPeriod(1);
+        g_timer_period_active = false;
     }
 }
 
@@ -1134,7 +1197,13 @@ int recomp_try_gl_plt(RecompContext* ctx, const char* sym) {
     }
     else if (strcmp(sym, "glGetFloatv") == 0) glGetFloatv((GLenum)arg_u32(ctx, 0), (GLfloat*)arg_ptr(ctx, 1));
     else if (strcmp(sym, "glClear") == 0) glClear((GLbitfield)arg_u32(ctx, 0));
-    else if (strcmp(sym, "glClearColor") == 0) glClearColor(arg_f32(ctx, 0), arg_f32(ctx, 1), arg_f32(ctx, 2), arg_f32(ctx, 3));
+    else if (strcmp(sym, "glClearColor") == 0) {
+        g_guest_clear_color[0] = arg_f32(ctx, 0);
+        g_guest_clear_color[1] = arg_f32(ctx, 1);
+        g_guest_clear_color[2] = arg_f32(ctx, 2);
+        g_guest_clear_color[3] = arg_f32(ctx, 3);
+        glClearColor(g_guest_clear_color[0], g_guest_clear_color[1], g_guest_clear_color[2], g_guest_clear_color[3]);
+    }
     else if (strcmp(sym, "glColorMask") == 0) glColorMask((GLboolean)arg_u32(ctx, 0), (GLboolean)arg_u32(ctx, 1), (GLboolean)arg_u32(ctx, 2), (GLboolean)arg_u32(ctx, 3));
     else if (strcmp(sym, "glDepthFunc") == 0) glDepthFunc((GLenum)arg_u32(ctx, 0));
     else if (strcmp(sym, "glDepthMask") == 0) glDepthMask((GLboolean)arg_u32(ctx, 0));
@@ -1298,6 +1367,18 @@ int recomp_try_gl_plt(RecompContext* ctx, const char* sym) {
     } else if (strcmp(sym, "glBindFramebufferEXT") == 0) {
         g_bound_fbo = arg_u32(ctx, 1);
         if (p_glBindFramebuffer) p_glBindFramebuffer((GLenum)arg_u32(ctx, 0), g_bound_fbo);
+        if (g_bound_fbo == 0u && g_hglrc && !g_in_begin_end) {
+            int bx = 0, by = 0, bw = g_client_w, bh = g_client_h;
+            compute_fbo0_box(&bx, &by, &bw, &bh);
+            if (bx > 0 || by > 0 || bw < g_client_w || bh < g_client_h) {
+                GLboolean was_scissor = glIsEnabled(GL_SCISSOR_TEST);
+                if (was_scissor) glDisable(GL_SCISSOR_TEST);
+                glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+                glClear(GL_COLOR_BUFFER_BIT);
+                glClearColor(g_guest_clear_color[0], g_guest_clear_color[1], g_guest_clear_color[2], g_guest_clear_color[3]);
+                if (was_scissor) glEnable(GL_SCISSOR_TEST);
+            }
+        }
         apply_active_viewport();
     } else if (strcmp(sym, "glFramebufferTexture2DEXT") == 0) {
         if (p_glFramebufferTexture2D) p_glFramebufferTexture2D((GLenum)arg_u32(ctx, 0), (GLenum)arg_u32(ctx, 1), (GLenum)arg_u32(ctx, 2), arg_u32(ctx, 3), arg_i32(ctx, 4));

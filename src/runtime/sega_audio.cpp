@@ -115,7 +115,12 @@ void sample_voice_frame(const SegaVoice& v, uint32_t frame_idx, float* out_l, fl
     }
     uint32_t fi = frame_idx % total_frames;
     uint32_t off = fi * bpf;
-    const uint8_t* ptr = g_runtime.arena + v.buf_va + off;
+    if ((uint64_t)v.buf_va + (uint64_t)off + (uint64_t)bpf > 0x100000000ULL) {
+        *out_l = 0.0f;
+        *out_r = 0.0f;
+        return;
+    }
+    const uint8_t* ptr = g_runtime.arena + (uint64_t)v.buf_va + (uint64_t)off;
 
     if (v.format == 0x08u) {
         float l = ((int)ptr[0] - 128) / 128.0f;
@@ -136,7 +141,13 @@ void sample_voice_frame(const SegaVoice& v, uint32_t frame_idx, float* out_l, fl
 }
 
 void mix_block(int16_t* dst, uint32_t frames) {
-    std::vector<float> accum((size_t)frames * 2u, 0.0f);
+    float stack_accum[kMixChunkFrames * 2] = {};
+    std::vector<float> fallback_accum;
+    float* accum = stack_accum;
+    if (frames > kMixChunkFrames) {
+        fallback_accum.assign((size_t)frames * 2u, 0.0f);
+        accum = fallback_accum.data();
+    }
     int total_voices = 0, playing_voices = 0, stereo_bgm = 0, mono_sfx = 0, active_audible = 0;
     double bgm_sq_sum = 0.0, sfx_l_sq_sum = 0.0, sfx_r_sq_sum = 0.0;
     uint32_t diag_blk = g_diag_blocks++;
@@ -269,53 +280,100 @@ void mix_block(int16_t* dst, uint32_t frames) {
     }
 }
 
-void mixer_thread_proc() {
-    if (!g_mute) {
-        g_wave_event = CreateEventA(nullptr, FALSE, FALSE, nullptr);
-        WAVEFORMATEX wfx = {};
-        wfx.wFormatTag = WAVE_FORMAT_PCM;
-        wfx.nChannels = 2;
-        wfx.nSamplesPerSec = kMixSampleRate;
-        wfx.wBitsPerSample = 16;
-        wfx.nBlockAlign = 4;
-        wfx.nAvgBytesPerSec = kMixSampleRate * 4;
-
-        if (waveOutOpen(&g_wave_out, WAVE_MAPPER, &wfx, (DWORD_PTR)g_wave_event, 0, CALLBACK_EVENT) == MMSYSERR_NOERROR) {
-            for (int i = 0; i < kNumWaveBufs; ++i) {
-                memset(&g_wave_hdrs[i], 0, sizeof(WAVEHDR));
-                g_wave_hdrs[i].lpData = reinterpret_cast<LPSTR>(g_wave_pcm[i]);
-                g_wave_hdrs[i].dwBufferLength = kMixChunkFrames * 4u;
-                waveOutPrepareHeader(g_wave_out, &g_wave_hdrs[i], sizeof(WAVEHDR));
-                mix_block(g_wave_pcm[i], kMixChunkFrames);
-                waveOutWrite(g_wave_out, &g_wave_hdrs[i], sizeof(WAVEHDR));
+void close_wave_device() {
+    if (g_wave_out) {
+        waveOutReset(g_wave_out);
+        for (int i = 0; i < kNumWaveBufs; ++i) {
+            if (g_wave_hdrs[i].dwFlags & WHDR_PREPARED) {
+                waveOutUnprepareHeader(g_wave_out, &g_wave_hdrs[i], sizeof(WAVEHDR));
             }
-            while (g_mixer_running.load()) {
-                WaitForSingleObject(g_wave_event, 25);
-                if (!g_mixer_running.load()) break;
-                for (int i = 0; i < kNumWaveBufs; ++i) {
-                    if (g_wave_hdrs[i].dwFlags & WHDR_DONE) {
-                        mix_block(g_wave_pcm[i], kMixChunkFrames);
-                        waveOutWrite(g_wave_out, &g_wave_hdrs[i], sizeof(WAVEHDR));
+            memset(&g_wave_hdrs[i], 0, sizeof(WAVEHDR));
+        }
+        waveOutClose(g_wave_out);
+        g_wave_out = nullptr;
+    }
+}
+
+bool try_open_wave_device() {
+    if (g_mute || g_wave_out) return g_wave_out != nullptr;
+    if (waveOutGetNumDevs() == 0) return false;
+
+    WAVEFORMATEX wfx = {};
+    wfx.wFormatTag = WAVE_FORMAT_PCM;
+    wfx.nChannels = 2;
+    wfx.nSamplesPerSec = kMixSampleRate;
+    wfx.wBitsPerSample = 16;
+    wfx.nBlockAlign = 4;
+    wfx.nAvgBytesPerSec = kMixSampleRate * 4;
+
+    if (waveOutOpen(&g_wave_out, WAVE_MAPPER, &wfx, (DWORD_PTR)g_wave_event, 0, CALLBACK_EVENT) != MMSYSERR_NOERROR) {
+        g_wave_out = nullptr;
+        return false;
+    }
+    for (int i = 0; i < kNumWaveBufs; ++i) {
+        memset(&g_wave_hdrs[i], 0, sizeof(WAVEHDR));
+        g_wave_hdrs[i].lpData = reinterpret_cast<LPSTR>(g_wave_pcm[i]);
+        g_wave_hdrs[i].dwBufferLength = kMixChunkFrames * 4u;
+        if (waveOutPrepareHeader(g_wave_out, &g_wave_hdrs[i], sizeof(WAVEHDR)) != MMSYSERR_NOERROR) {
+            close_wave_device();
+            return false;
+        }
+        mix_block(g_wave_pcm[i], kMixChunkFrames);
+        if (waveOutWrite(g_wave_out, &g_wave_hdrs[i], sizeof(WAVEHDR)) != MMSYSERR_NOERROR) {
+            close_wave_device();
+            return false;
+        }
+    }
+    return true;
+}
+
+void mixer_thread_proc() {
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+    g_wave_event = CreateEventA(nullptr, FALSE, FALSE, nullptr);
+    uint32_t reopen_ticks = 0;
+
+    if (!g_mute) {
+        try_open_wave_device();
+    }
+
+    while (g_mixer_running.load()) {
+        if (g_wave_out && !g_mute) {
+            WaitForSingleObject(g_wave_event, 25);
+            if (!g_mixer_running.load()) break;
+            bool device_lost = false;
+            for (int i = 0; i < kNumWaveBufs; ++i) {
+                if (g_wave_hdrs[i].dwFlags & WHDR_DONE) {
+                    mix_block(g_wave_pcm[i], kMixChunkFrames);
+                    MMRESULT mr = waveOutWrite(g_wave_out, &g_wave_hdrs[i], sizeof(WAVEHDR));
+                    if (mr != MMSYSERR_NOERROR) {
+                        device_lost = true;
+                        break;
                     }
                 }
             }
-            waveOutReset(g_wave_out);
-            for (int i = 0; i < kNumWaveBufs; ++i) {
-                waveOutUnprepareHeader(g_wave_out, &g_wave_hdrs[i], sizeof(WAVEHDR));
+            if (device_lost) {
+                close_wave_device();
+                reopen_ticks = 0;
             }
-            waveOutClose(g_wave_out);
-            g_wave_out = nullptr;
-        }
-        if (g_wave_event) {
-            CloseHandle(g_wave_event);
-            g_wave_event = nullptr;
+        } else {
+            if (g_wave_out && g_mute) {
+                close_wave_device();
+            }
+            /* Fallback / muted clock advancement + hot-plug audio output recovery every ~2s */
+            WaitForSingleObject(g_wave_event, 21);
+            if (!g_mixer_running.load()) break;
+            mix_block(g_wave_pcm[0], kMixChunkFrames);
+            if (!g_mute && (++reopen_ticks >= 96u)) {
+                reopen_ticks = 0;
+                try_open_wave_device();
+            }
         }
     }
 
-    /* Fallback / muted clock advancement so streaming buffer positions still advance smoothly */
-    while (g_mixer_running.load()) {
-        Sleep(21);
-        mix_block(g_wave_pcm[0], kMixChunkFrames);
+    close_wave_device();
+    if (g_wave_event) {
+        CloseHandle(g_wave_event);
+        g_wave_event = nullptr;
     }
 }
 

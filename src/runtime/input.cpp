@@ -314,7 +314,7 @@ void input_poll(HWND focus_wnd) {
     bool active = true;
     if (focus_wnd != nullptr) {
         HWND fg = GetForegroundWindow();
-        active = (fg == focus_wnd || fg == nullptr);
+        active = (fg == focus_wnd) && !IsIconic(focus_wnd);
     }
 
     float digital_steer = 0.0f;

@@ -9,6 +9,7 @@
 #include "image_meta.h"
 
 #include <windows.h>
+#include <algorithm>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -64,6 +65,7 @@ struct AppConfig {
     int height = 768;
     int fullscreen = 0;
     int vsync = 1;
+    int aspect_mode = 0; /* 0 = auto, 1 = fit (5:3), 2 = stretch */
     float bloom = 0.30f;
     int mute = 0;
     float volume = 0.85f;
@@ -73,6 +75,19 @@ struct AppConfig {
     WheelConfig wheel;
     AppConfig() { wheel_dinput_default_config(&wheel); }
 };
+
+int parse_bool_ci(const char* v) {
+    if (!v) return 0;
+    return (_stricmp(v, "true") == 0 || _stricmp(v, "1") == 0 ||
+            _stricmp(v, "yes") == 0 || _stricmp(v, "on") == 0) ? 1 : 0;
+}
+
+int parse_aspect_mode(const char* v) {
+    if (!v) return 0;
+    if (_stricmp(v, "fit") == 0 || _stricmp(v, "5:3") == 0 || _stricmp(v, "letterbox") == 0) return 1;
+    if (_stricmp(v, "stretch") == 0 || _stricmp(v, "fill") == 0) return 2;
+    return 0; /* auto */
+}
 
 bool read_json_string(const char* json_path, const char* key_name, char* out_dir, size_t out_cap) {
     FILE* f = fopen(json_path, "rb");
@@ -195,6 +210,7 @@ void write_default_config(const char* path) {
         "height = 768\n"
         "fullscreen = false\n"
         "vsync = true\n"
+        "aspect = auto\n"
         "bloom = 0.30\n"
         "mute = false\n"
         "volume = 0.85\n"
@@ -237,37 +253,39 @@ void load_config(const char* path, AppConfig* cfg) {
         char* ve = v + strlen(v);
         while (ve > v && (ve[-1] == ' ' || ve[-1] == '\t' || ve[-1] == '\r' || ve[-1] == '\n')) *--ve = '\0';
 
-        if (strcmp(k, "game_dir") == 0) {
-            size_t vlen = strlen(v);
-            if (vlen >= 2 && v[0] == '"' && v[vlen - 1] == '"') {
-                v[vlen - 1] = '\0';
-                ++v;
-            }
+        size_t vlen = strlen(v);
+        if (vlen >= 2 && ((v[0] == '"' && v[vlen - 1] == '"') || (v[0] == '\'' && v[vlen - 1] == '\''))) {
+            v[vlen - 1] = '\0';
+            ++v;
+        }
+
+        if (_stricmp(k, "game_dir") == 0) {
             if (!v[0] || _stricmp(v, "auto") == 0) {
                 cfg->game_dir[0] = '\0';
             } else {
                 snprintf(cfg->game_dir, sizeof(cfg->game_dir), "%s", v);
             }
         }
-        else if (strcmp(k, "width") == 0) cfg->width = atoi(v);
-        else if (strcmp(k, "height") == 0) cfg->height = atoi(v);
-        else if (strcmp(k, "fullscreen") == 0) cfg->fullscreen = (strcmp(v, "true") == 0 || strcmp(v, "1") == 0) ? 1 : 0;
-        else if (strcmp(k, "vsync") == 0) cfg->vsync = (strcmp(v, "true") == 0 || strcmp(v, "1") == 0) ? 1 : 0;
-        else if (strcmp(k, "bloom") == 0) cfg->bloom = (float)atof(v);
-        else if (strcmp(k, "mute") == 0) cfg->mute = (strcmp(v, "true") == 0 || strcmp(v, "1") == 0) ? 1 : 0;
-        else if (strcmp(k, "volume") == 0) cfg->volume = (float)atof(v);
-        else if (strcmp(k, "free_play") == 0) cfg->free_play = (strcmp(v, "true") == 0 || strcmp(v, "1") == 0) ? 1 : 0;
-        else if (strcmp(k, "deadzone") == 0) cfg->deadzone = (float)atof(v);
-        else if (strcmp(k, "rumble") == 0) cfg->rumble = (strcmp(v, "true") == 0 || strcmp(v, "1") == 0) ? 1 : 0;
-        else if (strcmp(k, "wheel_deadzone") == 0) cfg->wheel.deadzone = (float)atof(v);
-        else if (strcmp(k, "wheel_sensitivity") == 0) cfg->wheel.sensitivity = (float)atof(v);
-        else if (strcmp(k, "wheel_ffb") == 0) cfg->wheel.ffb_enabled = (strcmp(v, "true") == 0 || strcmp(v, "1") == 0) ? 1 : 0;
-        else if (strcmp(k, "wheel_ffb_strength") == 0) cfg->wheel.ffb_strength = (float)atof(v);
-        else if (strcmp(k, "wheel_gas_axis") == 0) cfg->wheel.gas_axis = wheel_dinput_parse_axis(v);
-        else if (strcmp(k, "wheel_brake_axis") == 0) cfg->wheel.brake_axis = wheel_dinput_parse_axis(v);
-        else if (strcmp(k, "wheel_invert_gas") == 0) cfg->wheel.invert_gas = wheel_dinput_parse_tristate(v);
-        else if (strcmp(k, "wheel_invert_brake") == 0) cfg->wheel.invert_brake = wheel_dinput_parse_tristate(v);
-        else if (strcmp(k, "wheel_combined_pedals") == 0) cfg->wheel.combined_pedals = wheel_dinput_parse_tristate(v);
+        else if (_stricmp(k, "width") == 0) cfg->width = std::clamp(atoi(v), 320, 16384);
+        else if (_stricmp(k, "height") == 0) cfg->height = std::clamp(atoi(v), 240, 16384);
+        else if (_stricmp(k, "fullscreen") == 0) cfg->fullscreen = parse_bool_ci(v);
+        else if (_stricmp(k, "vsync") == 0) cfg->vsync = parse_bool_ci(v);
+        else if (_stricmp(k, "aspect") == 0) cfg->aspect_mode = parse_aspect_mode(v);
+        else if (_stricmp(k, "bloom") == 0) cfg->bloom = std::clamp((float)atof(v), 0.0f, 1.0f);
+        else if (_stricmp(k, "mute") == 0) cfg->mute = parse_bool_ci(v);
+        else if (_stricmp(k, "volume") == 0) cfg->volume = std::clamp((float)atof(v), 0.0f, 1.0f);
+        else if (_stricmp(k, "free_play") == 0) cfg->free_play = parse_bool_ci(v);
+        else if (_stricmp(k, "deadzone") == 0) cfg->deadzone = std::clamp((float)atof(v), 0.02f, 0.45f);
+        else if (_stricmp(k, "rumble") == 0) cfg->rumble = parse_bool_ci(v);
+        else if (_stricmp(k, "wheel_deadzone") == 0) cfg->wheel.deadzone = std::clamp((float)atof(v), 0.0f, 0.25f);
+        else if (_stricmp(k, "wheel_sensitivity") == 0) cfg->wheel.sensitivity = std::clamp((float)atof(v), 0.5f, 4.0f);
+        else if (_stricmp(k, "wheel_ffb") == 0) cfg->wheel.ffb_enabled = parse_bool_ci(v);
+        else if (_stricmp(k, "wheel_ffb_strength") == 0) cfg->wheel.ffb_strength = std::clamp((float)atof(v), 0.0f, 1.0f);
+        else if (_stricmp(k, "wheel_gas_axis") == 0) cfg->wheel.gas_axis = wheel_dinput_parse_axis(v);
+        else if (_stricmp(k, "wheel_brake_axis") == 0) cfg->wheel.brake_axis = wheel_dinput_parse_axis(v);
+        else if (_stricmp(k, "wheel_invert_gas") == 0) cfg->wheel.invert_gas = wheel_dinput_parse_tristate(v);
+        else if (_stricmp(k, "wheel_invert_brake") == 0) cfg->wheel.invert_brake = wheel_dinput_parse_tristate(v);
+        else if (_stricmp(k, "wheel_combined_pedals") == 0) cfg->wheel.combined_pedals = wheel_dinput_parse_tristate(v);
     }
     fclose(f);
 }
@@ -394,9 +412,10 @@ int main(int argc, char** argv) {
         else if (strcmp(argv[i], "--skip-ctors") == 0) skip_ctors = 1;
         else if (strcmp(argv[i], "--diag") == 0) diag = 1;
         else if (strcmp(argv[i], "--gl-debug") == 0) gl_debug = 1;
-        else if (strcmp(argv[i], "--bloom") == 0 && i + 1 < argc) cfg.bloom = (float)atof(argv[++i]);
-        else if (strcmp(argv[i], "--width") == 0 && i + 1 < argc) cfg.width = atoi(argv[++i]);
-        else if (strcmp(argv[i], "--height") == 0 && i + 1 < argc) cfg.height = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--bloom") == 0 && i + 1 < argc) cfg.bloom = std::clamp((float)atof(argv[++i]), 0.0f, 1.0f);
+        else if (strcmp(argv[i], "--aspect") == 0 && i + 1 < argc) cfg.aspect_mode = parse_aspect_mode(argv[++i]);
+        else if (strcmp(argv[i], "--width") == 0 && i + 1 < argc) cfg.width = std::clamp(atoi(argv[++i]), 320, 16384);
+        else if (strcmp(argv[i], "--height") == 0 && i + 1 < argc) cfg.height = std::clamp(atoi(argv[++i]), 240, 16384);
         else if (strcmp(argv[i], "--fullscreen") == 0) cfg.fullscreen = 1;
         else if (strcmp(argv[i], "--vsync") == 0 && i + 1 < argc) cfg.vsync = atoi(argv[++i]);
         else if (strcmp(argv[i], "--mute") == 0) cfg.mute = 1;
@@ -445,6 +464,7 @@ int main(int argc, char** argv) {
     }
     gl_shim_set_debug(gl_debug);
     gl_shim_set_bloom(cfg.bloom);
+    gl_shim_set_aspect_mode(cfg.aspect_mode);
     gl_shim_set_headless(headless);
     gl_shim_configure(cfg.width, cfg.height, cfg.fullscreen, cfg.vsync, max_frames, capture_frame, abs_capture);
     sega_audio_configure(cfg.mute, cfg.volume);
@@ -520,19 +540,37 @@ int main(int argc, char** argv) {
         }
     }
 
-    if (!resolved_game || guest_arena_init(elf_path, jennifer_dir) != 0) {
+    int arena_rc = resolved_game ? guest_arena_init(elf_path, jennifer_dir) : -4;
+    if (!resolved_game || arena_rc != 0) {
         char msg[1536];
-        snprintf(msg, sizeof(msg),
-                 "OutRun 2 SP SDX arcade game data ('Jennifer') was not found.\n\n"
-                 "Please copy your OutRun 2 SP SDX 'or2g' folder (or 'Jennifer' folder) into:\n"
-                 "  %s\\game\\\n\n"
-                 "Or open outrun2sp.toml and set:\n"
-                 "  game_dir = C:\\Path\\To\\OutRun 2 SP SDX\n\n"
-                 "(Expected layout: <game_dir>\\or2g\\disk0\\Jennifer\\Jennifer)",
-                 exe_dir);
-        fprintf(stderr, "Failed to initialize guest arena: %s\n", msg);
+        const char* box_title = "OutRun 2 SP SDX - Game Files Required";
+        if (resolved_game && (arena_rc == -7 || arena_rc == -8)) {
+            box_title = "OutRun 2 SP SDX - Incompatible or Encrypted Game Binary";
+            snprintf(msg, sizeof(msg),
+                     "Found '%s', but it is either encrypted or a different game revision.\n\n"
+                     "This native Win64 static recompilation requires the decrypted 32-bit ELF binary:\n"
+                     "  OutRun 2 SP SDX (Rev 1.003, 2006-08-31, Sega Lindbergh Yellow)\n"
+                     "  or2g\\disk0\\Jennifer\\Jennifer (entry VA 0x%08x)",
+                     elf_path, (unsigned)JENNIFER_ENTRY_VA);
+        } else if (resolved_game && arena_rc >= -3 && arena_rc <= -1) {
+            box_title = "OutRun 2 SP SDX - Memory Allocation Failed";
+            snprintf(msg, sizeof(msg),
+                     "Failed to reserve/commit the 4 GiB 32-bit guest virtual address space (code %d).\n"
+                     "Please close memory-heavy background programs and try again.",
+                     arena_rc);
+        } else {
+            snprintf(msg, sizeof(msg),
+                     "OutRun 2 SP SDX arcade game data ('Jennifer') was not found.\n\n"
+                     "Please copy your OutRun 2 SP SDX 'or2g' folder (or 'Jennifer' folder) into:\n"
+                     "  %s\\game\\\n\n"
+                     "Or open outrun2sp.toml and set:\n"
+                     "  game_dir = C:\\Path\\To\\OutRun 2 SP SDX\n\n"
+                     "(Expected layout: <game_dir>\\or2g\\disk0\\Jennifer\\Jennifer)",
+                     exe_dir);
+        }
+        fprintf(stderr, "Failed to initialize guest arena (%d): %s\n", arena_rc, msg);
         if (!headless) {
-            MessageBoxA(nullptr, msg, "OutRun 2 SP SDX - Game Files Required", MB_OK | MB_ICONERROR);
+            MessageBoxA(nullptr, msg, box_title, MB_OK | MB_ICONERROR);
         }
         return 1;
     }
@@ -552,6 +590,7 @@ int main(int argc, char** argv) {
     lindbergh_eeprom_flush();
     input_shutdown();
     sega_audio_shutdown();
+    gl_shim_shutdown();
 
     /* Background guest pthreads (e.g. LXSYNC) may still be blocked on condvars; terminate process without releasing arena early */
     ExitProcess((UINT)rc);

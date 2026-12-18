@@ -11,6 +11,9 @@
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
+#include <atomic>
+#include <thread>
+#include <vector>
 
 namespace {
 
@@ -606,6 +609,218 @@ void test_thrustmaster_wheel_and_pedals() {
     printf("[PASS] test_thrustmaster_wheel_and_pedals\n");
 }
 
+void test_heap_overflow_and_multithreaded_stress() {
+    /* 1. 32-bit integer wraparound & bounds guards */
+    CHECK(guest_malloc(0xFFFFFFF8u) == 0u, "near-4GB malloc rejected without wraparound");
+    CHECK(guest_calloc(0x20000000u, 16u) == 0u, "overflowing calloc rejected");
+    CHECK(guest_realloc(0x00001234u, 64u) == 0u, "out-of-heap realloc pointer rejected");
+
+    uint32_t p = guest_malloc(32u);
+    CHECK(p != 0u, "valid small malloc");
+    CHECK(guest_realloc(p, 0xFFFFFFF8u) == 0u, "overflowing realloc rejected safely");
+    guest_free(p);
+
+    /* 2. Multi-threaded concurrent malloc / realloc / free stress */
+    std::atomic<int> thread_errors{0};
+    std::vector<std::thread> workers;
+    for (int t = 0; t < 4; ++t) {
+        workers.emplace_back([t, &thread_errors]() {
+            for (int iter = 0; iter < 250; ++iter) {
+                uint32_t sz = 24u + (uint32_t)((iter * 37 + t * 13) % 512);
+                uint32_t va = guest_malloc(sz);
+                if (!va) { thread_errors++; return; }
+                uint8_t tag = (uint8_t)(0xA0 + t);
+                memset(g_runtime.arena + va, tag, sz);
+                uint32_t va2 = guest_realloc(va, sz + 128u);
+                if (!va2) { guest_free(va); thread_errors++; return; }
+                for (uint32_t k = 0; k < sz; ++k) {
+                    if (g_runtime.arena[va2 + k] != tag) {
+                        thread_errors++;
+                        break;
+                    }
+                }
+                guest_free(va2);
+            }
+        });
+    }
+    for (auto& th : workers) th.join();
+    CHECK(thread_errors.load() == 0, "4-thread concurrent heap stress had 0 errors");
+
+    printf("[PASS] test_heap_overflow_and_multithreaded_stress\n");
+}
+
+void test_posix_vsnprintf_sscanf_and_gcc33_string() {
+    RecompContext ctx;
+    guest_context_init(&ctx);
+    uint32_t esp0 = ctx.esp;
+
+    /* 1. Dynamic '*' width & precision in guest snprintf */
+    uint32_t out_va = guest_calloc(256u, 1u);
+    uint32_t fmt_va = guest_alloc_cstr("[%0*d|%-*d|%*.*s|%llx]");
+    uint32_t str_va = guest_alloc_cstr("EVILCORP_OUTRUN");
+
+    /* Push cdecl args right-to-left: 0x123456789ABCDEF0ULL, str_va, prec=8, width=10, -7, width=4, 42, width=5, fmt, cap, out */
+    RECOMP_PUSH32(&ctx, 0x12345678u); /* high dword of uint64 */
+    RECOMP_PUSH32(&ctx, 0x9ABCDEF0u); /* low dword of uint64 */
+    RECOMP_PUSH32(&ctx, str_va);
+    RECOMP_PUSH32(&ctx, 8u);
+    RECOMP_PUSH32(&ctx, 10u);
+    RECOMP_PUSH32(&ctx, (uint32_t)-7);
+    RECOMP_PUSH32(&ctx, 4u);
+    RECOMP_PUSH32(&ctx, 42u);
+    RECOMP_PUSH32(&ctx, 5u);
+    RECOMP_PUSH32(&ctx, fmt_va);
+    RECOMP_PUSH32(&ctx, 256u);
+    RECOMP_PUSH32(&ctx, out_va);
+    RECOMP_PUSH32(&ctx, 0xDEAD0201u);
+    recomp_plt_call(&ctx, "snprintf");
+    ctx.esp += 48u;
+    CHECK(ctx.esp == esp0, "esp balanced after dynamic-width snprintf");
+    const char* formatted = (const char*)(g_runtime.arena + out_va);
+    CHECK(strcmp(formatted, "[00042|-7  |  EVILCORP|123456789abcdef0]") == 0,
+          "guest_vsnprintf handles %0*d, %-*d, %*.*s, and %llx accurately");
+
+    /* 2. sscanf with %*[^=] and %[^,] scan-sets */
+    uint32_t s_in_va = guest_alloc_cstr("stage=SunnyBeach,42");
+    uint32_t s_fmt_va = guest_alloc_cstr("%*[^=]=%31[^,],%d");
+    uint32_t s_tok_va = guest_calloc(64u, 1u);
+    uint32_t s_num_va = guest_calloc(4u, 1u);
+    RECOMP_PUSH32(&ctx, s_num_va);
+    RECOMP_PUSH32(&ctx, s_tok_va);
+    RECOMP_PUSH32(&ctx, s_fmt_va);
+    RECOMP_PUSH32(&ctx, s_in_va);
+    RECOMP_PUSH32(&ctx, 0xDEAD0202u);
+    recomp_plt_call(&ctx, "sscanf");
+    ctx.esp += 16u;
+    CHECK(ctx.eax == 2u && ctx.esp == esp0, "sscanf parsed 2 scan-set items");
+    CHECK(strcmp((const char*)(g_runtime.arena + s_tok_va), "SunnyBeach") == 0 &&
+          MEM_R32(&ctx, s_num_va) == 42u, "sscanf scan-set results match");
+
+    /* 3. GCC 3.3 std::string C1 -> append -> replace(5, 3, ...) -> _Rep::_M_destroy */
+    uint32_t str_obj_va = guest_calloc(8u, 1u);
+    uint32_t alloc_dummy_va = guest_calloc(4u, 1u);
+    uint32_t init_cstr_va = guest_alloc_cstr("stageXXX");
+    uint32_t ext_cstr_va  = guest_alloc_cstr(".bin");
+    uint32_t rep_cstr_va  = guest_alloc_cstr("02b");
+
+    RECOMP_PUSH32(&ctx, alloc_dummy_va);
+    RECOMP_PUSH32(&ctx, init_cstr_va);
+    RECOMP_PUSH32(&ctx, str_obj_va);
+    RECOMP_PUSH32(&ctx, 0xDEAD0203u);
+    recomp_plt_call(&ctx, "_ZNSsC1EPKcRKSaIcE");
+    ctx.esp += 12u;
+
+    RECOMP_PUSH32(&ctx, 4u);
+    RECOMP_PUSH32(&ctx, ext_cstr_va);
+    RECOMP_PUSH32(&ctx, str_obj_va);
+    RECOMP_PUSH32(&ctx, 0xDEAD0204u);
+    recomp_plt_call(&ctx, "_ZNSs6appendEPKcj");
+    ctx.esp += 12u;
+
+    RECOMP_PUSH32(&ctx, 3u);
+    RECOMP_PUSH32(&ctx, rep_cstr_va);
+    RECOMP_PUSH32(&ctx, 3u);
+    RECOMP_PUSH32(&ctx, 5u);
+    RECOMP_PUSH32(&ctx, str_obj_va);
+    RECOMP_PUSH32(&ctx, 0xDEAD0205u);
+    recomp_plt_call(&ctx, "_ZNSs7replaceEjjPKcj");
+    ctx.esp += 20u;
+
+    uint32_t data_va = MEM_R32(&ctx, str_obj_va);
+    CHECK(data_va != 0u && strcmp((const char*)(g_runtime.arena + data_va), "stage02b.bin") == 0,
+          "GCC 3.3 std::string append + replace produced 'stage02b.bin'");
+    CHECK(MEM_R32(&ctx, data_va - 12u) == 12u, "GCC 3.3 _Rep::length updated to 12");
+
+    RECOMP_PUSH32(&ctx, alloc_dummy_va);
+    RECOMP_PUSH32(&ctx, data_va - 12u);
+    RECOMP_PUSH32(&ctx, 0xDEAD0206u);
+    recomp_plt_call(&ctx, "_ZNSs4_Rep10_M_destroyERKSaIcE");
+    ctx.esp += 8u;
+    CHECK(ctx.esp == esp0, "esp balanced after GCC 3.3 std::string lifecycle");
+
+    guest_free(rep_cstr_va);
+    guest_free(ext_cstr_va);
+    guest_free(init_cstr_va);
+    guest_free(alloc_dummy_va);
+    guest_free(str_obj_va);
+    guest_free(s_num_va);
+    guest_free(s_tok_va);
+    guest_free(s_fmt_va);
+    guest_free(s_in_va);
+    guest_free(str_va);
+    guest_free(fmt_va);
+    guest_free(out_va);
+    printf("[PASS] test_posix_vsnprintf_sscanf_and_gcc33_string\n");
+}
+
+void test_recursive_pthread_mutex_and_clock() {
+    RecompContext ctx;
+    guest_context_init(&ctx);
+    uint32_t esp0 = ctx.esp;
+
+    uint32_t mtx_va = guest_calloc(24u, 1u);
+    RECOMP_PUSH32(&ctx, 0u);
+    RECOMP_PUSH32(&ctx, mtx_va);
+    RECOMP_PUSH32(&ctx, 0xDEAD0301u);
+    recomp_plt_call(&ctx, "pthread_mutex_init");
+    ctx.esp += 8u;
+
+    /* Recursive lock x2 + unlock x2 on same thread must not deadlock */
+    for (int i = 0; i < 2; ++i) {
+        RECOMP_PUSH32(&ctx, mtx_va);
+        RECOMP_PUSH32(&ctx, 0xDEAD0302u);
+        recomp_plt_call(&ctx, "pthread_mutex_lock");
+        ctx.esp += 4u;
+        CHECK(ctx.eax == 0u, "recursive pthread_mutex_lock succeeded");
+    }
+    for (int i = 0; i < 2; ++i) {
+        RECOMP_PUSH32(&ctx, mtx_va);
+        RECOMP_PUSH32(&ctx, 0xDEAD0303u);
+        recomp_plt_call(&ctx, "pthread_mutex_unlock");
+        ctx.esp += 4u;
+        CHECK(ctx.eax == 0u, "recursive pthread_mutex_unlock succeeded");
+    }
+    RECOMP_PUSH32(&ctx, mtx_va);
+    RECOMP_PUSH32(&ctx, 0xDEAD0304u);
+    recomp_plt_call(&ctx, "pthread_mutex_destroy");
+    ctx.esp += 4u;
+
+    /* Monotonic gettimeofday + localtime_r */
+    uint32_t tv1_va = guest_calloc(8u, 1u);
+    uint32_t tv2_va = guest_calloc(8u, 1u);
+    uint32_t tm_va  = guest_calloc(44u, 1u);
+
+    RECOMP_PUSH32(&ctx, 0u);
+    RECOMP_PUSH32(&ctx, tv1_va);
+    RECOMP_PUSH32(&ctx, 0xDEAD0305u);
+    recomp_plt_call(&ctx, "gettimeofday");
+    ctx.esp += 8u;
+
+    RECOMP_PUSH32(&ctx, 0u);
+    RECOMP_PUSH32(&ctx, tv2_va);
+    RECOMP_PUSH32(&ctx, 0xDEAD0306u);
+    recomp_plt_call(&ctx, "gettimeofday");
+    ctx.esp += 8u;
+
+    uint64_t t1 = (uint64_t)MEM_R32(&ctx, tv1_va) * 1000000ULL + MEM_R32(&ctx, tv1_va + 4u);
+    uint64_t t2 = (uint64_t)MEM_R32(&ctx, tv2_va) * 1000000ULL + MEM_R32(&ctx, tv2_va + 4u);
+    CHECK(t2 >= t1 && MEM_R32(&ctx, tv1_va) > 1700000000u, "gettimeofday is monotonic and valid");
+
+    RECOMP_PUSH32(&ctx, tm_va);
+    RECOMP_PUSH32(&ctx, tv1_va);
+    RECOMP_PUSH32(&ctx, 0xDEAD0307u);
+    recomp_plt_call(&ctx, "localtime_r");
+    ctx.esp += 8u;
+    CHECK(ctx.eax == tm_va && (int32_t)MEM_R32(&ctx, tm_va + 20u) >= 124, "localtime_r populated struct tm");
+    CHECK(ctx.esp == esp0, "esp balanced after mutex & clock tests");
+
+    guest_free(tm_va);
+    guest_free(tv2_va);
+    guest_free(tv1_va);
+    guest_free(mtx_va);
+    printf("[PASS] test_recursive_pthread_mutex_and_clock\n");
+}
+
 } // namespace
 
 int main() {
@@ -626,6 +841,9 @@ int main() {
     test_xbox_controller_mapping();
     test_jvs_and_freeplay_injection();
     test_thrustmaster_wheel_and_pedals();
+    test_heap_overflow_and_multithreaded_stress();
+    test_posix_vsnprintf_sscanf_and_gcc33_string();
+    test_recursive_pthread_mutex_and_clock();
 
     guest_arena_shutdown();
 

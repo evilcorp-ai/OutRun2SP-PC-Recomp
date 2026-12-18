@@ -112,16 +112,32 @@ void lindbergh_set_diag(int enabled) {
 
 void lindbergh_eeprom_flush(void) {
     if (!g_eeprom_loaded) return;
-    char dir1[1100], dir2[1100], path[1100];
+    char dir1[1100], dir2[1100], path[1100], tmp_path[1120];
     snprintf(dir1, sizeof(dir1), "%s\\resources", g_save_dir);
     snprintf(dir2, sizeof(dir2), "%s\\resources\\saves", g_save_dir);
     _mkdir(dir1);
     _mkdir(dir2);
     build_eeprom_path(path, sizeof(path));
-    FILE* f = fopen(path, "wb");
+    snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", path);
+    FILE* f = fopen(tmp_path, "wb");
     if (f) {
-        fwrite(g_eeprom, 1, sizeof(g_eeprom), f);
+        size_t written = fwrite(g_eeprom, 1, sizeof(g_eeprom), f);
+        fflush(f);
         fclose(f);
+        if (written == sizeof(g_eeprom)) {
+            if (!MoveFileExA(tmp_path, path, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+                /* Fallback direct write if antivirus/filesystem temporarily locks MoveFileExA */
+                FILE* df = fopen(path, "wb");
+                if (df) {
+                    fwrite(g_eeprom, 1, sizeof(g_eeprom), df);
+                    fflush(df);
+                    fclose(df);
+                }
+                DeleteFileA(tmp_path);
+            }
+        } else {
+            DeleteFileA(tmp_path);
+        }
     }
 }
 

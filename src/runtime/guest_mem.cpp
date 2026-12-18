@@ -88,11 +88,30 @@ int guest_arena_init(const char* elf_path, const char* jennifer_dir) {
     if (!commit_guest_range(GUEST_STACK_BASE, GUEST_STACK_SIZE)) return -3;
     init_heap();
 
-    /* Load ELF PT_LOAD segments */
+    /* Load & validate ELF32 x86 image before mapping PT_LOAD segments */
     FILE* f = fopen(elf_path, "rb");
     if (!f) {
         fprintf(stderr, "[ERROR] Cannot open ELF image: %s\n", elf_path);
         return -4;
+    }
+
+    uint8_t ehdr[32] = {};
+    if (fread(ehdr, 1, sizeof(ehdr), f) != sizeof(ehdr) ||
+        ehdr[0] != 0x7Fu || ehdr[1] != 'E' || ehdr[2] != 'L' || ehdr[3] != 'F' ||
+        ehdr[4] != 1u /* ELFCLASS32 */ || ehdr[5] != 1u /* ELFDATA2LSB */) {
+        fclose(f);
+        fprintf(stderr, "[ERROR] Invalid or encrypted ELF32 image (expected decrypted 32-bit OutRun 2 SP SDX 1.003 'Jennifer'): %s\n", elf_path);
+        return -7;
+    }
+    uint16_t e_machine = 0;
+    uint32_t e_entry = 0;
+    memcpy(&e_machine, ehdr + 18, 2);
+    memcpy(&e_entry, ehdr + 24, 4);
+    if (e_machine != 3u /* EM_386 */ || e_entry != JENNIFER_ENTRY_VA) {
+        fclose(f);
+        fprintf(stderr, "[ERROR] ELF revision mismatch in '%s' (machine=%u entry=0x%08x, expected EM_386 entry=0x%08x for OutRun 2 SP SDX 1.003)\n",
+                elf_path, (unsigned)e_machine, e_entry, (unsigned)JENNIFER_ENTRY_VA);
+        return -8;
     }
 
     for (size_t i = 0; i < JENNIFER_SEG_COUNT; ++i) {
@@ -131,10 +150,13 @@ int guest_arena_init(const char* elf_path, const char* jennifer_dir) {
 }
 
 void guest_arena_shutdown(void) {
+    std::lock_guard<std::mutex> lock(g_heap_mutex);
     if (g_runtime.arena) {
         VirtualFree(g_runtime.arena, 0, MEM_RELEASE);
         g_runtime.arena = nullptr;
     }
+    g_heap_head = 0;
+    g_heap_committed_end = 0;
     g_runtime.initialized = 0;
 }
 
@@ -146,22 +168,29 @@ void guest_context_init(RecompContext* ctx) {
     ctx->fpu_cw = 0x037Fu;
 }
 
-uint32_t guest_malloc(uint32_t size) {
-    std::lock_guard<std::mutex> lock(g_heap_mutex);
+namespace {
+
+uint32_t guest_malloc_unlocked(uint32_t size) {
+    if (!g_runtime.arena) return 0;
     if (size == 0) size = 16u;
+    if (size > GUEST_HEAP_SIZE - 64u) return 0;
     uint32_t req = align16(size);
 
     uint32_t cur_va = g_heap_head;
     while (cur_va != 0) {
         HeapBlock* blk = block_ptr(cur_va);
+        if (blk->magic != kBlockMagic) return 0;
         if (blk->free_flag && blk->size >= req) {
             uint32_t payload_va = cur_va + (uint32_t)sizeof(HeapBlock);
-            uint32_t needed_end = payload_va + req + (uint32_t)sizeof(HeapBlock);
+            uint64_t needed_end64 = (uint64_t)payload_va + (uint64_t)req + (uint64_t)sizeof(HeapBlock);
+            if (needed_end64 > (uint64_t)GUEST_HEAP_BASE + (uint64_t)GUEST_HEAP_SIZE) {
+                return 0;
+            }
+            uint32_t needed_end = (uint32_t)needed_end64;
             if (needed_end > g_heap_committed_end) {
-                uint32_t grow = align16(needed_end - g_heap_committed_end + 0x01000000u);
-                if (g_heap_committed_end + grow > GUEST_HEAP_BASE + GUEST_HEAP_SIZE) {
-                    grow = (GUEST_HEAP_BASE + GUEST_HEAP_SIZE) - g_heap_committed_end;
-                }
+                uint64_t grow64 = (uint64_t)(needed_end - g_heap_committed_end) + 0x01000000ULL;
+                uint64_t max_grow = ((uint64_t)GUEST_HEAP_BASE + (uint64_t)GUEST_HEAP_SIZE) - (uint64_t)g_heap_committed_end;
+                uint32_t grow = (grow64 > max_grow) ? (uint32_t)max_grow : align16((uint32_t)grow64);
                 if (grow == 0 || !commit_guest_range(g_heap_committed_end, grow)) {
                     return 0;
                 }
@@ -185,33 +214,25 @@ uint32_t guest_malloc(uint32_t size) {
     return 0;
 }
 
-uint32_t guest_calloc(uint32_t count, uint32_t size) {
-    uint64_t total = (uint64_t)count * (uint64_t)size;
-    if (total > 0xFFFFFFFFULL) return 0;
-    uint32_t ptr = guest_malloc((uint32_t)total);
-    if (ptr && total > 0) {
-        memset(g_runtime.arena + ptr, 0, (size_t)total);
-    }
-    return ptr;
-}
-
-void guest_free(uint32_t ptr) {
-    if (ptr < GUEST_HEAP_BASE + sizeof(HeapBlock) || ptr >= GUEST_HEAP_BASE + GUEST_HEAP_SIZE) {
+void guest_free_unlocked(uint32_t ptr) {
+    if (!g_runtime.arena ||
+        ptr < GUEST_HEAP_BASE + sizeof(HeapBlock) ||
+        ptr >= GUEST_HEAP_BASE + GUEST_HEAP_SIZE) {
         return;
     }
-    std::lock_guard<std::mutex> lock(g_heap_mutex);
     uint32_t blk_va = ptr - (uint32_t)sizeof(HeapBlock);
     HeapBlock* blk = block_ptr(blk_va);
-    if (blk->magic != kBlockMagic) return;
+    if (blk->magic != kBlockMagic || blk->free_flag) return;
     blk->free_flag = 1u;
 
     /* Coalesce contiguous free blocks */
     uint32_t cur_va = g_heap_head;
     while (cur_va != 0) {
         HeapBlock* c = block_ptr(cur_va);
+        if (c->magic != kBlockMagic) break;
         if (c->free_flag && c->next != 0) {
             HeapBlock* n = block_ptr(c->next);
-            if (n->free_flag) {
+            if (n->magic == kBlockMagic && n->free_flag) {
                 c->size += (uint32_t)sizeof(HeapBlock) + n->size;
                 c->next = n->next;
                 continue;
@@ -221,19 +242,48 @@ void guest_free(uint32_t ptr) {
     }
 }
 
+} // namespace
+
+uint32_t guest_malloc(uint32_t size) {
+    std::lock_guard<std::mutex> lock(g_heap_mutex);
+    return guest_malloc_unlocked(size);
+}
+
+uint32_t guest_calloc(uint32_t count, uint32_t size) {
+    uint64_t total = (uint64_t)count * (uint64_t)size;
+    if (total > (uint64_t)(GUEST_HEAP_SIZE - 64u)) return 0;
+    uint32_t ptr = guest_malloc((uint32_t)total);
+    if (ptr) {
+        uint32_t clr = (total > 0) ? (uint32_t)total : 16u;
+        memset(g_runtime.arena + ptr, 0, (size_t)clr);
+    }
+    return ptr;
+}
+
+void guest_free(uint32_t ptr) {
+    std::lock_guard<std::mutex> lock(g_heap_mutex);
+    guest_free_unlocked(ptr);
+}
+
 uint32_t guest_realloc(uint32_t ptr, uint32_t size) {
     if (ptr == 0) return guest_malloc(size);
     if (size == 0) {
         guest_free(ptr);
         return 0;
     }
+    if (size > GUEST_HEAP_SIZE - 64u) return 0;
+    if (ptr < GUEST_HEAP_BASE + sizeof(HeapBlock) || ptr >= GUEST_HEAP_BASE + GUEST_HEAP_SIZE) {
+        return 0;
+    }
+    std::lock_guard<std::mutex> lock(g_heap_mutex);
     HeapBlock* blk = block_ptr(ptr - (uint32_t)sizeof(HeapBlock));
-    if (blk->magic != kBlockMagic) return 0;
-    if (blk->size >= size) return ptr;
-    uint32_t np = guest_malloc(size);
+    if (blk->magic != kBlockMagic || blk->free_flag) return 0;
+    uint32_t old_size = blk->size;
+    if (old_size >= size) return ptr;
+    uint32_t np = guest_malloc_unlocked(size);
     if (np) {
-        memcpy(g_runtime.arena + np, g_runtime.arena + ptr, blk->size);
-        guest_free(ptr);
+        memcpy(g_runtime.arena + np, g_runtime.arena + ptr, old_size);
+        guest_free_unlocked(ptr);
     }
     return np;
 }
@@ -313,6 +363,14 @@ void guest_resolve_path(const char* guest_path, char* out_win_path, size_t out_c
         return;
     } else if (strcmp(rel, "/disk1") == 0) {
         snprintf(out_win_path, out_cap, "%s\\resources\\saves\\disk1", save_base);
+        to_backslashes(out_win_path);
+        return;
+    } else if (strncmp(rel, "/tmp/", 5) == 0) {
+        snprintf(out_win_path, out_cap, "%s\\resources\\saves\\tmp\\%s", save_base, rel + 5);
+        to_backslashes(out_win_path);
+        return;
+    } else if (strcmp(rel, "/tmp") == 0) {
+        snprintf(out_win_path, out_cap, "%s\\resources\\saves\\tmp", save_base);
         to_backslashes(out_win_path);
         return;
     } else if (strncmp(rel, "/disk0/Jennifer/", 16) == 0) {
