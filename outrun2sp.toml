@@ -1,0 +1,25 @@
+# OutRun 2 SP SDX (Win64 Native Recomp) User Settings
+# Place your 'or2g' (or 'Jennifer') folder inside 'game\' next to outrun2sp.exe,
+# or set game_dir to the full path of your OutRun 2 SP SDX folder.
+game_dir = auto
+width = 1280
+height = 768
+fullscreen = false
+vsync = true
+bloom = 0.30
+mute = false
+volume = 0.85
+free_play = true
+deadzone = 0.15
+rumble = true
+
+# Thrustmaster / Steering Wheel & Pedals
+wheel_deadzone = 0.01
+wheel_sensitivity = 1.0
+wheel_ffb = true
+wheel_ffb_strength = 0.70
+wheel_gas_axis = auto
+wheel_brake_axis = auto
+wheel_invert_gas = auto
+wheel_invert_brake = auto
+wheel_combined_pedals = auto

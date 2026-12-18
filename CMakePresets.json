@@ -1,0 +1,42 @@
+{
+  "version": 4,
+  "cmakeMinimumRequired": {
+    "major": 3,
+    "minor": 25,
+    "patch": 0
+  },
+  "configurePresets": [
+    {
+      "name": "win64-msvc-release",
+      "displayName": "Win64 MSVC Release (Ninja)",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/win64-msvc-release",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "RelWithDebInfo",
+        "CMAKE_C_COMPILER": "cl",
+        "CMAKE_CXX_COMPILER": "cl"
+      }
+    },
+    {
+      "name": "win64-msvc-debug",
+      "displayName": "Win64 MSVC Debug (Ninja)",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/win64-msvc-debug",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug",
+        "CMAKE_C_COMPILER": "cl",
+        "CMAKE_CXX_COMPILER": "cl"
+      }
+    }
+  ],
+  "buildPresets": [
+    {
+      "name": "win64-msvc-release",
+      "configurePreset": "win64-msvc-release"
+    },
+    {
+      "name": "win64-msvc-debug",
+      "configurePreset": "win64-msvc-debug"
+    }
+  ]
+}

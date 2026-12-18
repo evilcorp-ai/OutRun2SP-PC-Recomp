@@ -1,0 +1,30 @@
+# Local game dumps and imported assets (never commit copyrighted Sega files)
+private/
+
+# Generated static recompilation C sources and transpiled GLSL shaders
+generated/
+
+# CMake / MSVC build artifacts
+build/
+out/
+*.pdb
+*.obj
+*.ilk
+*.exp
+*.lib
+*.exe
+
+# Python caches
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# IDE / OS
+.vs/
+.vscode/
+Thumbs.db
+Desktop.ini
+
+# Portable distribution output and runtime saves
+dist/
+resources/saves/

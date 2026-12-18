@@ -1,0 +1,60 @@
+# OutRun 2 SP SDX (Sega Lindbergh Yellow) Static Recompilation Manifest
+
+[project]
+name = "outrun2sp"
+platform = "sega-lindbergh-x86"
+elf_path = "private/assets/Jennifer/Jennifer"
+out_directory = "generated"
+functions_per_shard = 90
+
+[guest_memory]
+arena_size = "0x100000000"
+heap_base = "0x10000000"
+heap_size = "0x18000000"
+stack_base = "0x7F000000"
+stack_size = "0x00FF0000"
+stub_base  = "0x09000000"
+
+[display]
+default_width = 1280
+default_height = 768
+fullscreen = false
+
+# Native C hooks replacing hardware/privileged Lindbergh functions.
+# Functions listed here emit a call to hook_<symbol>(ctx) instead of lifting raw x86.
+[hooks.override]
+amDongleInit = "hook_amDongleInit"
+amDongleExit = "hook_amDongleExit"
+amDongleReceive = "hook_amDongleReceive"
+amDongleSend = "hook_amDongleSend"
+amDongleIsAvailable = "hook_amDongleIsAvailable"
+amDongleIsDevelop = "hook_amDongleIsDevelop"
+amDongleUpdate = "hook_amDongleUpdate"
+ArcadeIsDongleError = "hook_ArcadeIsDongleError"
+ArcadeUpDateDongleStatus = "hook_ArcadeUpDateDongleStatus"
+ArcadeIsJvsError = "hook_ArcadeIsJvsError"
+ArcadeServer = "hook_ArcadeServer"
+ArcadeIdle = "hook_ArcadeIdle"
+amDipswInit = "hook_amDipswInit"
+amDipswExit = "hook_amDipswExit"
+amDipswGetData = "hook_amDipswGetData"
+amDipswSetLed = "hook_amDipswSetLed"
+amEepromInit = "hook_amEepromInit"
+amEepromExit = "hook_amEepromExit"
+amEepromRead = "hook_amEepromRead"
+amEepromWrite = "hook_amEepromWrite"
+amEepromSetWorkaround = "hook_amEepromSetWorkaround"
+amLibIsBasebdAvailable = "hook_amLibIsBasebdAvailable"
+amJvsInit = "hook_amJvsInit"
+amJvsExit = "hook_amJvsExit"
+amJvsCheckInit = "hook_amJvsCheckInit"
+amJvsGetNodes = "hook_amJvsGetNodes"
+amJvsSendRequest = "hook_amJvsSendRequest"
+amJvsRecvAcknowledge = "hook_amJvsRecvAcknowledge"
+amJvsGetSense = "hook_amJvsGetSense"
+_Z11hardcomInitv = "hook_hardcomInit"
+_Z13hardcomRecChkv = "hook_hardcomRecChk"
+_Z22CabinetCtrl_InitDriverv = "hook_CabinetCtrl_InitDriver"
+_Z16hardacuIsInitEndv = "hook_hardacuIsInitEnd"
+_Z12CheckNetworkv = "hook_CheckNetwork"
+kswap_collect = "hook_kswap_collect"
