@@ -16,7 +16,47 @@
 #define RECOMP_SEH_STOP_MAX_CALLS 0xE0524501u
 #define RECOMP_SEH_FATAL          0xE0524502u
 
+/* Prefer high-performance discrete NVIDIA / AMD GPU on Windows 10 & 11 hybrid CPU+iGPU systems (e.g. i9-12900K + RTX 3080 Ti) */
+extern "C" {
+__declspec(dllexport) DWORD NvOptimusEnablement = 0x00000001;
+__declspec(dllexport) int   AmdPowerXpressRequestHighPerformance = 1;
+}
+
 namespace {
+
+void enable_high_dpi_awareness() {
+    /* Belt-and-suspenders fallback alongside embedded PerMonitorV2 manifest for Windows 10 (1607/1703+) & Windows 11 */
+    HMODULE user32 = GetModuleHandleA("user32.dll");
+    if (user32) {
+        typedef BOOL (WINAPI *PFN_SetProcessDpiAwarenessContext)(HANDLE);
+        auto fn_ctx = reinterpret_cast<PFN_SetProcessDpiAwarenessContext>(
+            GetProcAddress(user32, "SetProcessDpiAwarenessContext"));
+        if (fn_ctx) {
+            /* DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = (HANDLE)-4, PER_MONITOR_AWARE = (HANDLE)-3 */
+            if (fn_ctx(reinterpret_cast<HANDLE>(static_cast<intptr_t>(-4))) ||
+                fn_ctx(reinterpret_cast<HANDLE>(static_cast<intptr_t>(-3)))) {
+                return;
+            }
+        }
+    }
+    HMODULE shcore = LoadLibraryA("shcore.dll");
+    if (shcore) {
+        typedef HRESULT (WINAPI *PFN_SetProcessDpiAwareness)(int);
+        auto fn_sh = reinterpret_cast<PFN_SetProcessDpiAwareness>(
+            GetProcAddress(shcore, "SetProcessDpiAwareness"));
+        if (fn_sh && SUCCEEDED(fn_sh(2 /* PROCESS_PER_MONITOR_DPI_AWARE */))) {
+            return;
+        }
+    }
+    if (user32) {
+        typedef BOOL (WINAPI *PFN_SetProcessDPIAware)(void);
+        auto fn_legacy = reinterpret_cast<PFN_SetProcessDPIAware>(
+            GetProcAddress(user32, "SetProcessDPIAware"));
+        if (fn_legacy) {
+            fn_legacy();
+        }
+    }
+}
 
 struct AppConfig {
     char game_dir[1024] = {};
@@ -301,6 +341,8 @@ int run_guest_seh(RecompContext* ctx, int skip_ctors, uint32_t argv_va) {
 } // namespace
 
 int main(int argc, char** argv) {
+    enable_high_dpi_awareness();
+
     char cwd[1024] = ".";
     GetCurrentDirectoryA(sizeof(cwd), cwd);
     char exe_dir[1024] = ".";

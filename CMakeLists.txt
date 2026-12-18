@@ -67,7 +67,7 @@ target_link_libraries(outrun2sp_core PUBLIC
     gdi32
 )
 
-add_executable(outrun2sp src/main.cpp)
+add_executable(outrun2sp src/main.cpp src/outrun2sp.manifest)
 target_link_libraries(outrun2sp PRIVATE outrun2sp_core)
 if(MSVC)
     target_compile_options(outrun2sp PRIVATE /W3 /wd4996)

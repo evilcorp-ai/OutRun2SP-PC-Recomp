@@ -71,7 +71,17 @@ uint64_t g_fps_last_frame = 0;
 uint32_t g_bound_array_buffer = 0;
 uint32_t g_bound_element_buffer = 0;
 uint32_t g_bound_fbo = 0;
+uint32_t g_bound_tex_2d = 0;
 GLint    g_logical_viewport[4] = { 0, 0, 1280, 768 };
+GLint    g_logical_scissor[4]  = { 0, 0, 1280, 768 };
+
+struct SavedGlAttrib {
+    GLbitfield mask;
+    GLint      viewport[4];
+    GLint      scissor[4];
+};
+SavedGlAttrib g_attrib_stack[32] = {};
+int           g_attrib_sp = 0;
 
 uint32_t g_glut_kbd_cb = 0;
 uint32_t g_glut_special_cb = 0;
@@ -169,6 +179,57 @@ PFN_glBeginOcclusionQueryNV        p_glBeginOcclusionQueryNV = nullptr;
 PFN_glEndOcclusionQueryNV          p_glEndOcclusionQueryNV = nullptr;
 PFN_glGetOcclusionQueryuivNV       p_glGetOcclusionQueryuivNV = nullptr;
 
+void apply_active_viewport() {
+    if (!g_hglrc) return;
+    if (g_bound_fbo == 0u) {
+        int cw = g_client_w > 0 ? g_client_w : 1;
+        int ch = g_client_h > 0 ? g_client_h : 1;
+        GLint sx = (GLint)((int64_t)g_logical_viewport[0] * cw / 1280);
+        GLint sy = (GLint)((int64_t)g_logical_viewport[1] * ch / 768);
+        GLsizei sw = (GLsizei)((int64_t)g_logical_viewport[2] * cw / 1280);
+        GLsizei sh = (GLsizei)((int64_t)g_logical_viewport[3] * ch / 768);
+        glViewport(sx, sy, sw > 0 ? sw : 1, sh > 0 ? sh : 1);
+    } else {
+        GLsizei vw = g_logical_viewport[2] > 0 ? g_logical_viewport[2] : 1;
+        GLsizei vh = g_logical_viewport[3] > 0 ? g_logical_viewport[3] : 1;
+        glViewport(g_logical_viewport[0], g_logical_viewport[1], vw, vh);
+    }
+}
+
+void apply_active_scissor() {
+    if (!g_hglrc) return;
+    if (g_bound_fbo == 0u) {
+        int cw = g_client_w > 0 ? g_client_w : 1;
+        int ch = g_client_h > 0 ? g_client_h : 1;
+        GLint sx = (GLint)((int64_t)g_logical_scissor[0] * cw / 1280);
+        GLint sy = (GLint)((int64_t)g_logical_scissor[1] * ch / 768);
+        GLsizei sw = (GLsizei)((int64_t)g_logical_scissor[2] * cw / 1280);
+        GLsizei sh = (GLsizei)((int64_t)g_logical_scissor[3] * ch / 768);
+        glScissor(sx, sy, sw > 0 ? sw : 1, sh > 0 ? sh : 1);
+    } else {
+        GLsizei sw = g_logical_scissor[2] > 0 ? g_logical_scissor[2] : 1;
+        GLsizei sh = g_logical_scissor[3] > 0 ? g_logical_scissor[3] : 1;
+        glScissor(g_logical_scissor[0], g_logical_scissor[1], sw, sh);
+    }
+}
+
+void sync_client_rect_from_hwnd(HWND hwnd, bool update_gl_viewport) {
+    if (!hwnd || IsIconic(hwnd)) return;
+    RECT crc = {};
+    if (GetClientRect(hwnd, &crc)) {
+        int cw = crc.right - crc.left;
+        int ch = crc.bottom - crc.top;
+        if (cw > 0 && ch > 0) {
+            bool changed = (cw != g_client_w || ch != g_client_h);
+            g_client_w = cw;
+            g_client_h = ch;
+            if (changed && update_gl_viewport && g_hglrc && g_bound_fbo == 0u && !g_in_begin_end) {
+                apply_active_viewport();
+            }
+        }
+    }
+}
+
 void toggle_fullscreen() {
     if (!g_hwnd) return;
     DWORD style = (DWORD)GetWindowLongA(g_hwnd, GWL_STYLE);
@@ -192,6 +253,7 @@ void toggle_fullscreen() {
                      SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_FRAMECHANGED);
         g_is_fullscreen = false;
     }
+    sync_client_rect_from_hwnd(g_hwnd, true);
 }
 
 LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
@@ -203,9 +265,27 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             if (nw > 0 && nh > 0) {
                 g_client_w = nw;
                 g_client_h = nh;
+                if (g_hglrc && g_bound_fbo == 0u && !g_in_begin_end) {
+                    apply_active_viewport();
+                }
             }
         }
         return 0;
+    case 0x02E0: /* WM_DPICHANGED */
+        if (!g_is_fullscreen && lParam) {
+            const RECT* suggested = reinterpret_cast<const RECT*>(lParam);
+            SetWindowPos(hwnd, nullptr,
+                         suggested->left, suggested->top,
+                         suggested->right - suggested->left,
+                         suggested->bottom - suggested->top,
+                         SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+        sync_client_rect_from_hwnd(hwnd, true);
+        return 0;
+    case WM_DISPLAYCHANGE:
+    case WM_EXITSIZEMOVE:
+        sync_client_rect_from_hwnd(hwnd, true);
+        break;
     case WM_KEYDOWN:
         if (wParam == VK_F11 || (wParam == VK_RETURN && (GetKeyState(VK_MENU) & 0x8000))) {
             toggle_fullscreen();
@@ -446,6 +526,26 @@ std::string translate_fp2_to_arbfp(const char* src, int len) {
 void ensure_gl_window() {
     if (g_headless || g_hglrc) return;
 
+    /* Ensure Per-Monitor V2 DPI awareness before any Win32 metrics/window calls (Windows 10 & 11) */
+    HMODULE user32 = GetModuleHandleA("user32.dll");
+    typedef BOOL (WINAPI *PFN_SetProcessDpiAwarenessContext)(HANDLE);
+    typedef UINT (WINAPI *PFN_GetDpiForSystem)(void);
+    typedef UINT (WINAPI *PFN_GetDpiForWindow)(HWND);
+    typedef BOOL (WINAPI *PFN_AdjustWindowRectExForDpi)(LPRECT, DWORD, BOOL, DWORD, UINT);
+    auto fn_set_dpi_ctx = user32 ? reinterpret_cast<PFN_SetProcessDpiAwarenessContext>(
+        GetProcAddress(user32, "SetProcessDpiAwarenessContext")) : nullptr;
+    auto fn_get_sys_dpi = user32 ? reinterpret_cast<PFN_GetDpiForSystem>(
+        GetProcAddress(user32, "GetDpiForSystem")) : nullptr;
+    auto fn_get_wnd_dpi = user32 ? reinterpret_cast<PFN_GetDpiForWindow>(
+        GetProcAddress(user32, "GetDpiForWindow")) : nullptr;
+    auto fn_adj_rect_dpi = user32 ? reinterpret_cast<PFN_AdjustWindowRectExForDpi>(
+        GetProcAddress(user32, "AdjustWindowRectExForDpi")) : nullptr;
+    if (fn_set_dpi_ctx) {
+        if (!fn_set_dpi_ctx(reinterpret_cast<HANDLE>(static_cast<intptr_t>(-4)))) {
+            fn_set_dpi_ctx(reinterpret_cast<HANDLE>(static_cast<intptr_t>(-3)));
+        }
+    }
+
     WNDCLASSA wc = {};
     wc.style = CS_OWNDC;
     wc.lpfnWndProc = WndProc;
@@ -454,12 +554,57 @@ void ensure_gl_window() {
     wc.lpszClassName = "OutRun2SPRecompWnd";
     RegisterClassA(&wc);
 
-    RECT rc = { 0, 0, g_cfg_w, g_cfg_h };
-    AdjustWindowRect(&rc, WS_OVERLAPPEDWINDOW, FALSE);
+    UINT target_dpi = fn_get_sys_dpi ? fn_get_sys_dpi() : 96u;
+    if (target_dpi == 0u) target_dpi = 96u;
+
+    POINT pt_zero = { 0, 0 };
+    MONITORINFO mi = { sizeof(mi) };
+    bool have_mi = GetMonitorInfoA(MonitorFromPoint(pt_zero, MONITOR_DEFAULTTOPRIMARY), &mi) != FALSE;
+
+    int req_w = g_cfg_w > 0 ? g_cfg_w : 1280;
+    int req_h = g_cfg_h > 0 ? g_cfg_h : 768;
+    const DWORD wnd_style = WS_OVERLAPPEDWINDOW;
+
+    auto calc_outer_rect = [&](int cw, int ch) -> RECT {
+        RECT r = { 0, 0, cw, ch };
+        if (fn_adj_rect_dpi) {
+            fn_adj_rect_dpi(&r, wnd_style, FALSE, 0, target_dpi);
+        } else {
+            AdjustWindowRectEx(&r, wnd_style, FALSE, 0);
+        }
+        return r;
+    };
+
+    RECT rc = calc_outer_rect(req_w, req_h);
+    int win_x = CW_USEDEFAULT;
+    int win_y = CW_USEDEFAULT;
+    if (have_mi && !g_cfg_fullscreen) {
+        int work_w = mi.rcWork.right - mi.rcWork.left;
+        int work_h = mi.rcWork.bottom - mi.rcWork.top;
+        int border_w = (rc.right - rc.left) - req_w;
+        int border_h = (rc.bottom - rc.top) - req_h;
+        int max_cw = work_w - border_w;
+        int max_ch = work_h - border_h;
+        if (max_cw >= 320 && max_ch >= 240 && (req_w > max_cw || req_h > max_ch)) {
+            double scale_w = (double)max_cw / (double)req_w;
+            double scale_h = (double)max_ch / (double)req_h;
+            double scale = scale_w < scale_h ? scale_w : scale_h;
+            req_w = std::max(320, (int)(req_w * scale));
+            req_h = std::max(240, (int)(req_h * scale));
+            rc = calc_outer_rect(req_w, req_h);
+        }
+        int outer_w = rc.right - rc.left;
+        int outer_h = rc.bottom - rc.top;
+        win_x = std::max((int)mi.rcWork.left, (int)mi.rcWork.left + (work_w - outer_w) / 2);
+        win_y = std::max((int)mi.rcWork.top,  (int)mi.rcWork.top  + (work_h - outer_h) / 2);
+    }
+
+    g_client_w = req_w;
+    g_client_h = req_h;
     g_hwnd = CreateWindowExA(
         0, wc.lpszClassName, "OutRun 2 SP SDX - Native Win64 Recomp",
-        WS_OVERLAPPEDWINDOW | WS_VISIBLE,
-        CW_USEDEFAULT, CW_USEDEFAULT,
+        wnd_style | WS_VISIBLE,
+        win_x, win_y,
         rc.right - rc.left, rc.bottom - rc.top,
         nullptr, nullptr, wc.hInstance, nullptr);
 
@@ -475,8 +620,8 @@ void ensure_gl_window() {
         if (msg.message == WM_QUIT) g_close_requested = true;
     }
 
-    g_client_w = g_cfg_w;
-    g_client_h = g_cfg_h;
+    /* Always read actual physical client pixels rather than overwriting with requested g_cfg_w/h */
+    sync_client_rect_from_hwnd(g_hwnd, false);
     g_hdc = GetDC(g_hwnd);
 
     PIXELFORMATDESCRIPTOR pfd = {};
@@ -508,14 +653,26 @@ void ensure_gl_window() {
     QueryPerformanceCounter(&g_fps_last_qpc);
     QueryPerformanceCounter(&g_next_frame_qpc);
 
-    fprintf(stderr, "[GL] Renderer: %s | Version: %s | NV_VP=%s ARB_FP=%s\n",
-            (const char*)glGetString(GL_RENDERER),
-            (const char*)glGetString(GL_VERSION),
-            p_glLoadProgramNV ? "YES" : "NO",
-            p_glProgramStringARB ? "YES" : "NO");
-
     if (g_cfg_fullscreen) {
         toggle_fullscreen();
+    }
+    sync_client_rect_from_hwnd(g_hwnd, false);
+    apply_active_viewport();
+
+    UINT actual_dpi = (fn_get_wnd_dpi && g_hwnd) ? fn_get_wnd_dpi(g_hwnd) : target_dpi;
+    const char* renderer_str = (const char*)glGetString(GL_RENDERER);
+    const char* version_str = (const char*)glGetString(GL_VERSION);
+    fprintf(stderr, "[GL] Renderer: %s | Version: %s | NV_VP=%s ARB_FP=%s\n",
+            renderer_str ? renderer_str : "unknown",
+            version_str ? version_str : "unknown",
+            p_glLoadProgramNV ? "YES" : "NO",
+            p_glProgramStringARB ? "YES" : "NO");
+    fprintf(stderr, "[GL] Window: config=%dx%d client=%dx%d dpi=%u fullscreen=%d\n",
+            g_cfg_w, g_cfg_h, g_client_w, g_client_h, (unsigned)actual_dpi, g_is_fullscreen ? 1 : 0);
+    if (!p_glLoadProgramNV || !p_glProgramStringARB) {
+        fprintf(stderr, "[GL] WARNING: Missing GL_NV_vertex_program2 / GL_ARB_fragment_program on '%s'. "
+                        "Ensure display is connected to a discrete NVIDIA GPU (Windows Graphics Settings -> High performance).\n",
+                renderer_str ? renderer_str : "unknown");
     }
 }
 
@@ -825,6 +982,7 @@ int recomp_try_gl_plt(RecompContext* ctx, const char* sym) {
     if (strcmp(sym, "glutSwapBuffers") == 0) {
         g_frame_count++;
         if (!g_headless && g_hdc) {
+            sync_client_rect_from_hwnd(g_hwnd, true);
             if (g_capture_frame > 0 && (int)g_frame_count == g_capture_frame && g_capture_path[0]) {
                 glFinish();
                 write_bmp_file(g_capture_path, g_client_w, g_client_h);
@@ -848,7 +1006,7 @@ int recomp_try_gl_plt(RecompContext* ctx, const char* sym) {
                         if (rem_ms > 2) {
                             Sleep((DWORD)(rem_ms - 1));
                         } else {
-                            SwitchToThread();
+                            YieldProcessor();
                         }
                         QueryPerformanceCounter(&now);
                     }
@@ -968,7 +1126,7 @@ int recomp_try_gl_plt(RecompContext* ctx, const char* sym) {
     else if (strcmp(sym, "glGetIntegerv") == 0) {
         GLenum pname = (GLenum)arg_u32(ctx, 0);
         GLint* out = (GLint*)arg_ptr(ctx, 1);
-        if (pname == GL_VIEWPORT && g_bound_fbo == 0 && out) {
+        if (pname == GL_VIEWPORT && out) {
             memcpy(out, g_logical_viewport, sizeof(g_logical_viewport));
         } else {
             glGetIntegerv(pname, out);
@@ -985,23 +1143,18 @@ int recomp_try_gl_plt(RecompContext* ctx, const char* sym) {
     else if (strcmp(sym, "glCullFace") == 0) glCullFace((GLenum)arg_u32(ctx, 0));
     else if (strcmp(sym, "glFrontFace") == 0) glFrontFace((GLenum)arg_u32(ctx, 0));
     else if (strcmp(sym, "glViewport") == 0) {
-        GLint vx = arg_i32(ctx, 0);
-        GLint vy = arg_i32(ctx, 1);
-        GLsizei vw = arg_i32(ctx, 2);
-        GLsizei vh = arg_i32(ctx, 3);
-        if (g_bound_fbo == 0) {
-            g_logical_viewport[0] = vx;
-            g_logical_viewport[1] = vy;
-            g_logical_viewport[2] = vw;
-            g_logical_viewport[3] = vh;
-            GLint sx = (GLint)((int64_t)vx * g_client_w / 1280);
-            GLint sy = (GLint)((int64_t)vy * g_client_h / 768);
-            GLsizei sw = (GLsizei)((int64_t)vw * g_client_w / 1280);
-            GLsizei sh = (GLsizei)((int64_t)vh * g_client_h / 768);
-            glViewport(sx, sy, sw > 0 ? sw : 1, sh > 0 ? sh : 1);
-        } else {
-            glViewport(vx, vy, vw, vh);
-        }
+        g_logical_viewport[0] = arg_i32(ctx, 0);
+        g_logical_viewport[1] = arg_i32(ctx, 1);
+        g_logical_viewport[2] = arg_i32(ctx, 2);
+        g_logical_viewport[3] = arg_i32(ctx, 3);
+        apply_active_viewport();
+    }
+    else if (strcmp(sym, "glScissor") == 0) {
+        g_logical_scissor[0] = arg_i32(ctx, 0);
+        g_logical_scissor[1] = arg_i32(ctx, 1);
+        g_logical_scissor[2] = arg_i32(ctx, 2);
+        g_logical_scissor[3] = arg_i32(ctx, 3);
+        apply_active_scissor();
     }
     else if (strcmp(sym, "glMatrixMode") == 0) glMatrixMode((GLenum)arg_u32(ctx, 0));
     else if (strcmp(sym, "glLoadIdentity") == 0) glLoadIdentity();
@@ -1028,8 +1181,30 @@ int recomp_try_gl_plt(RecompContext* ctx, const char* sym) {
     else if (strcmp(sym, "glShadeModel") == 0) glShadeModel((GLenum)arg_u32(ctx, 0));
     else if (strcmp(sym, "glPolygonOffset") == 0) glPolygonOffset(arg_f32(ctx, 0), arg_f32(ctx, 1));
     else if (strcmp(sym, "glPointSize") == 0) glPointSize(arg_f32(ctx, 0));
-    else if (strcmp(sym, "glPushAttrib") == 0) glPushAttrib((GLbitfield)arg_u32(ctx, 0));
-    else if (strcmp(sym, "glPopAttrib") == 0) glPopAttrib();
+    else if (strcmp(sym, "glPushAttrib") == 0) {
+        GLbitfield mask = (GLbitfield)arg_u32(ctx, 0);
+        if (g_attrib_sp < 32) {
+            g_attrib_stack[g_attrib_sp].mask = mask;
+            memcpy(g_attrib_stack[g_attrib_sp].viewport, g_logical_viewport, sizeof(g_logical_viewport));
+            memcpy(g_attrib_stack[g_attrib_sp].scissor, g_logical_scissor, sizeof(g_logical_scissor));
+            g_attrib_sp++;
+        }
+        glPushAttrib(mask);
+    }
+    else if (strcmp(sym, "glPopAttrib") == 0) {
+        glPopAttrib();
+        if (g_attrib_sp > 0) {
+            --g_attrib_sp;
+            if (g_attrib_stack[g_attrib_sp].mask & 0x00000800u /* GL_VIEWPORT_BIT */) {
+                memcpy(g_logical_viewport, g_attrib_stack[g_attrib_sp].viewport, sizeof(g_logical_viewport));
+            }
+            if (g_attrib_stack[g_attrib_sp].mask & 0x00080000u /* GL_SCISSOR_BIT */) {
+                memcpy(g_logical_scissor, g_attrib_stack[g_attrib_sp].scissor, sizeof(g_logical_scissor));
+                apply_active_scissor();
+            }
+        }
+        apply_active_viewport();
+    }
     else if (strcmp(sym, "glPushClientAttrib") == 0) glPushClientAttrib((GLbitfield)arg_u32(ctx, 0));
     else if (strcmp(sym, "glPopClientAttrib") == 0) glPopClientAttrib();
     else if (strcmp(sym, "glEnableClientState") == 0) glEnableClientState((GLenum)arg_u32(ctx, 0));
@@ -1042,8 +1217,25 @@ int recomp_try_gl_plt(RecompContext* ctx, const char* sym) {
     else if (strcmp(sym, "glDrawElements") == 0) glDrawElements((GLenum)arg_u32(ctx, 0), arg_i32(ctx, 1), (GLenum)arg_u32(ctx, 2), arg_ibo_ptr(ctx, 3));
     else if (strcmp(sym, "glGenTextures") == 0) glGenTextures(arg_i32(ctx, 0), (GLuint*)arg_ptr(ctx, 1));
     else if (strcmp(sym, "glDeleteTextures") == 0) glDeleteTextures(arg_i32(ctx, 0), (const GLuint*)arg_ptr(ctx, 1));
-    else if (strcmp(sym, "glBindTexture") == 0) glBindTexture((GLenum)arg_u32(ctx, 0), arg_u32(ctx, 1));
-    else if (strcmp(sym, "glTexParameteri") == 0) glTexParameteri((GLenum)arg_u32(ctx, 0), (GLenum)arg_u32(ctx, 1), arg_i32(ctx, 2));
+    else if (strcmp(sym, "glBindTexture") == 0) {
+        GLenum target = (GLenum)arg_u32(ctx, 0);
+        GLuint tex = arg_u32(ctx, 1);
+        if (target == GL_TEXTURE_2D) g_bound_tex_2d = tex;
+        glBindTexture(target, tex);
+    }
+    else if (strcmp(sym, "glTexParameteri") == 0) {
+        GLenum target = (GLenum)arg_u32(ctx, 0);
+        GLenum pname  = (GLenum)arg_u32(ctx, 1);
+        GLint  param  = arg_i32(ctx, 2);
+        /* Use bilinear filtering when DrawDefaultRenderTarget scales 1280x768 DefaultColorBuffer to a resized/fullscreen FBO 0 */
+        if (g_bound_fbo == 0u && target == GL_TEXTURE_2D && param == GL_NEAREST &&
+            (pname == GL_TEXTURE_MAG_FILTER || pname == GL_TEXTURE_MIN_FILTER) &&
+            (g_client_w != 1280 || g_client_h != 768) &&
+            g_bound_tex_2d != 0u && g_bound_tex_2d == MEM_R32(ctx, 0x08346364u)) {
+            param = GL_LINEAR;
+        }
+        glTexParameteri(target, pname, param);
+    }
     else if (strcmp(sym, "glTexParameterf") == 0) glTexParameterf((GLenum)arg_u32(ctx, 0), (GLenum)arg_u32(ctx, 1), arg_f32(ctx, 2));
     else if (strcmp(sym, "glTexParameterfv") == 0) glTexParameterfv((GLenum)arg_u32(ctx, 0), (GLenum)arg_u32(ctx, 1), (const GLfloat*)arg_ptr(ctx, 2));
     else if (strcmp(sym, "glTexEnvi") == 0) glTexEnvi((GLenum)arg_u32(ctx, 0), (GLenum)arg_u32(ctx, 1), arg_i32(ctx, 2));
@@ -1106,13 +1298,7 @@ int recomp_try_gl_plt(RecompContext* ctx, const char* sym) {
     } else if (strcmp(sym, "glBindFramebufferEXT") == 0) {
         g_bound_fbo = arg_u32(ctx, 1);
         if (p_glBindFramebuffer) p_glBindFramebuffer((GLenum)arg_u32(ctx, 0), g_bound_fbo);
-        if (g_bound_fbo == 0u && (g_client_w != 1280 || g_client_h != 768)) {
-            GLint sx = (GLint)((int64_t)g_logical_viewport[0] * g_client_w / 1280);
-            GLint sy = (GLint)((int64_t)g_logical_viewport[1] * g_client_h / 768);
-            GLsizei sw = (GLsizei)((int64_t)g_logical_viewport[2] * g_client_w / 1280);
-            GLsizei sh = (GLsizei)((int64_t)g_logical_viewport[3] * g_client_h / 768);
-            glViewport(sx, sy, sw > 0 ? sw : 1, sh > 0 ? sh : 1);
-        }
+        apply_active_viewport();
     } else if (strcmp(sym, "glFramebufferTexture2DEXT") == 0) {
         if (p_glFramebufferTexture2D) p_glFramebufferTexture2D((GLenum)arg_u32(ctx, 0), (GLenum)arg_u32(ctx, 1), (GLenum)arg_u32(ctx, 2), arg_u32(ctx, 3), arg_i32(ctx, 4));
     } else if (strcmp(sym, "glCompressedTexImage2DARB") == 0) {

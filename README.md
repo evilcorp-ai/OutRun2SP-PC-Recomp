@@ -1,13 +1,13 @@
-# OutRun 2 SP SDX — Windows 11 Native PC Recomp
+# OutRun 2 SP SDX — Windows 10 & 11 Native PC Recomp
 
-A native Windows 11 (x86-64) static recompilation port of **OutRun 2 SP SDX** (Sega Lindbergh Yellow, rev `1.003`, 2006-08-31).
+A native Windows 10 & Windows 11 (x86-64) static recompilation port of **OutRun 2 SP SDX** (Sega Lindbergh Yellow, rev `1.003`, 2006-08-31).
 
 > **Legal Notice:** No copyrighted game binaries, textures, audio, or shaders are included in this repository. You must provide your own copy of OutRun 2 SP SDX (`or2g/disk0/Jennifer/Jennifer` and its data directories).
 
 ## Features
 
 - **Full Static x86-32 → C11 Recompilation:** All `7,543` functions (`371,541+` instructions) lifted into native Win64 code with zero emulation interpreter overhead.
-- **Hardware OpenGL Shader Pipeline:** Direct WGL hardware execution of `GL_NV_vertex_program2` + `GL_NV_fragment_program2` / `GL_ARB_fragment_program`, VBO/FBO support, scalable resolution (`1280x768`, `1920x1080`, `2560x1440`, `3840x2160`), borderless fullscreen (`F11` / `Alt+Enter`), and VSync.
+- **Hardware OpenGL Shader Pipeline & High-DPI / Hybrid GPU Support:** Direct WGL hardware execution of `GL_NV_vertex_program2` + `GL_NV_fragment_program2` / `GL_ARB_fragment_program`, VBO/FBO support, embedded Windows 10/11 **Per-Monitor V2 High-DPI** awareness, automatic discrete GPU routing (`NvOptimusEnablement` / `AmdPowerXpressRequestHighPerformance`), scalable resolution (`960x540`, `1280x768`, `1920x1080`, `2560x1440`, `3840x2160`), borderless fullscreen (`F11` / `Alt+Enter`), and 60 FPS VSync.
 - **48 kHz Stereo Audio:** Real-time WinMM `waveOut` PCM mixer bridging `SEGAAPI_*` and CRI ADX (`lbrna`) audio streams.
 - **Controls & Persistence:** Keyboard + plug-and-play Windows 11 **Xbox Bluetooth / Wireless / Wired** controller support (all 4 XInput slots with hot-plug/wake-from-sleep reconnect, direct analog steering & triggers, optional rumble, plus WinMM HID gamepad fallback), Free Play mode, and persistent EEPROM saves (`resources/saves/eeprom.bin`).
 
@@ -38,7 +38,7 @@ Full plug-and-play **DirectInput 8 + Force Feedback** and **Xbox XInput Wheel** 
 - **Shifters & Force Feedback:** Left/Right wheel paddles (`Shift Down`/`Shift Up`), optional **TH8A / TH8S** USB H-shifter (gears 1–4), and **DirectInput Force Feedback** (speed-scaled self-centering spring + lateral cornering/braking resistance; auto-center is restored cleanly on exit).
 - **Tuning (`outrun2sp.toml`):** Adjust `wheel_deadzone` (`0.01`), `wheel_sensitivity` (`1.0`, increase e.g. to `2.0`–`3.0` on 900°/1080° wheels for 270° arcade lock), `wheel_ffb` / `wheel_ffb_strength`, or override `wheel_gas_axis`, `wheel_brake_axis`, `wheel_invert_gas`, `wheel_invert_brake`, and `wheel_combined_pedals`.
 
-## Quick Start (Windows 11)
+## Quick Start (Windows 10 & Windows 11)
 
 1. Import your game files:
    ```bat
